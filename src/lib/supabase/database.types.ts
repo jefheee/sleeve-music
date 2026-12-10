@@ -455,7 +455,16 @@ export interface Database {
       };
     };
     Views: Record<string, never>;
-    Functions: Record<string, never>;
+    Functions: {
+      sleeve_claim_sync_slot: {
+        Args: { p_job_id: string };
+        Returns: Json;
+      };
+      sleeve_release_sync_slot: {
+        Args: { p_job_id: string; p_status: string };
+        Returns: undefined;
+      };
+    };
     Enums: Record<string, never>;
     CompositeTypes: Record<string, never>;
   };

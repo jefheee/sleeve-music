@@ -1,92 +1,63 @@
-export type SpotifyItemSource = "playlist" | "liked";
-
-export interface SpotifyImage {
-  url: string;
-  height: number | null;
-  width: number | null;
+export interface SpotifyMe {
+  id: string;
+  displayName: string | null;
+  avatarUrl: string | null;
+  country: string | null;
 }
 
-export interface SpotifyArtistRef {
-  id: string | null;
-  name: string;
-  uri: string | null;
-}
-
-export interface SpotifyTrackPayload {
-  id: string | null;
+export interface NormalizedTrack {
+  id: string;
   uri: string;
-  name: string;
-  duration_ms: number;
+  title: string;
+  artists: { id: string | null; name: string }[];
+  albumName: string | null;
+  releaseDate: string | null;
+  durationMs: number | null;
+  popularity: number | null;
   explicit: boolean;
-  popularity: number;
-  is_local: boolean;
   isrc: string | null;
-  album_name: string | null;
-  release_date: string | null;
-  images: SpotifyImage[];
-  artists: SpotifyArtistRef[];
-  linked_from_uri: string | null;
+}
+
+export interface LibraryEntry {
+  track: NormalizedTrack;
+  addedAt: string | null;
+  addedBy: string | null;
+  position: number;
+}
+
+export interface SpotifyPage<T> {
+  items: T[];
+  total: number;
+  offset: number;
+  limit: number;
+  /** Raw item count returned by Spotify (including skipped null/local/episode items). */
+  rawCount: number;
+  /** Items dropped by defensive sanitization (null track, local, non-track). */
+  skippedCount: number;
 }
 
 export interface SpotifyPlaylistSummary {
   id: string;
-  uri: string;
   name: string;
   description: string | null;
-  image_url: string | null;
-  snapshot_id: string;
-  track_count: number;
-  is_owned: boolean;
-  is_collaborative: boolean;
+  imageUrl: string | null;
+  snapshotId: string | null;
+  trackCount: number;
+  ownerId: string | null;
+  isCollaborative: boolean;
 }
 
-export interface SpotifyPlaylistEntry {
-  added_at: string | null;
-  added_by: string | null;
-  position: number;
-  track: SpotifyTrackPayload;
+export interface SpotifyTokenProvider {
+  getAccessToken(): Promise<string>;
+  /** Called after a 401 with the stale token; must return a fresh token. */
+  refreshAccessToken(staleToken: string): Promise<string>;
 }
 
-export interface SpotifyPageResult<T> {
-  items: T[];
-  total: number;
-  limit: number;
-  offset: number;
-  hasNext: boolean;
-}
-
-export interface SpotifyAdapterConfig {
-  maxRateLimitWaitSeconds: number;
-  maxRetries: number;
-}
-
-export interface SpotifyAdapter {
-  /** Lists user playlists via `/v1/me/playlists` (limit <= 50). */
-  listUserPlaylists(
-    accessToken: string,
-    offset?: number,
-    limit?: number,
-  ): Promise<SpotifyPageResult<SpotifyPlaylistSummary>>;
-
-  /** Lists playlist tracks via 2026 `/v1/playlists/{id}/items` (limit <= 100). */
-  listPlaylistItems(
-    accessToken: string,
-    playlistId: string,
-    offset?: number,
-    limit?: number,
-  ): Promise<SpotifyPageResult<SpotifyPlaylistEntry>>;
-
-  /** Lists user Liked Songs via `/v1/me/tracks` (limit <= 50). */
-  listLikedTracks(
-    accessToken: string,
-    offset?: number,
-    limit?: number,
-  ): Promise<SpotifyPageResult<SpotifyPlaylistEntry>>;
-
-  /** Checks whether a playlist changed since last known `snapshot_id`. */
-  hasSnapshotChanged(
-    accessToken: string,
-    playlistId: string,
-    knownSnapshotId: string | null,
-  ): Promise<{ changed: boolean; currentSnapshotId: string }>;
+export interface SpotifyClientOptions {
+  tokens: SpotifyTokenProvider;
+  /** Invoked on 429 so the caller can persist api_rate_limits.retry_after_at. */
+  onRateLimited?: (retryAfterSeconds: number) => void | Promise<void>;
+  /** Max seconds to wait inline for a 429 before surfacing SpotifyRateLimitedError. */
+  maxInlineRetryAfterSeconds?: number;
+  fetchImpl?: typeof fetch;
 }

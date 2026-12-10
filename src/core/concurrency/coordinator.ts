@@ -1,49 +1,41 @@
-import type {
-  ExternalProviderName,
-  SyncJobType,
-} from "@/lib/supabase/database.types";
-import type {
-  ActivePresenceSnapshot,
-  ConcurrencyCoordinator,
-  ProviderPermit,
-  SyncJobCheckpoint,
-} from "./types";
-
-export const SLEEVE_PRESENCE_CHANNEL = "sleeve:active-sync-presence";
+import "server-only";
+import { createSupabaseServiceRoleClient } from "@/lib/supabase/server";
+import type { SlotClaim, SlotReleaseStatus, SlotStatus } from "./types";
 
 /**
- * Contract stub for multi-user concurrency governance.
- * Coordinates Realtime Presence counts, resumable `sync_jobs` checkpoints,
- * and `api_rate_limits` semaphores across simultaneous users.
+ * Atomically claims (or queues) a Spotify sync slot for a job.
+ * Dead workers (heartbeat > 60s) are reaped inside the SQL function.
  */
-export class SupabaseConcurrencyCoordinator implements ConcurrencyCoordinator {
-  async getActiveUserCount(): Promise<ActivePresenceSnapshot> {
-    return {
-      activeUserCount: 0,
-      channelName: SLEEVE_PRESENCE_CHANNEL,
-      observedAtIso: new Date().toISOString(),
-    };
-  }
+export async function claimSyncSlot(jobId: string): Promise<SlotClaim> {
+  const db = createSupabaseServiceRoleClient();
+  const { data, error } = await db.rpc("sleeve_claim_sync_slot", { p_job_id: jobId });
+  if (error) throw new Error("Failed to claim sync slot.");
+  const result = data as { status?: SlotStatus; queue_position?: number } | null;
+  return { status: result?.status ?? "failed", queuePosition: result?.queue_position ?? 0 };
+}
 
-  async enqueueSyncJob(
-    userId: string,
-    jobType: SyncJobType,
-    totalItems: number,
-  ): Promise<SyncJobCheckpoint> {
-    void userId;
-    void jobType;
-    void totalItems;
-    throw new Error(
-      "SupabaseConcurrencyCoordinator.enqueueSyncJob is scheduled for Phase 1.",
-    );
+export async function releaseSyncSlot(jobId: string, status: SlotReleaseStatus, errorMessage?: string): Promise<void> {
+  const db = createSupabaseServiceRoleClient();
+  const { error } = await db.rpc("sleeve_release_sync_slot", { p_job_id: jobId, p_status: status });
+  if (error) throw new Error("Failed to release sync slot.");
+  if (errorMessage) {
+    await db.from("sync_jobs").update({ error_message: errorMessage }).eq("id", jobId);
   }
+}
 
-  async acquireProviderPermit(
-    provider: ExternalProviderName,
-  ): Promise<ProviderPermit> {
-    void provider;
-    throw new Error(
-      "SupabaseConcurrencyCoordinator.acquireProviderPermit is scheduled for Phase 1.",
-    );
-  }
+export async function recordSpotifyRetryAfter(seconds: number): Promise<void> {
+  const db = createSupabaseServiceRoleClient();
+  await db
+    .from("api_rate_limits")
+    .update({ retry_after_at: new Date(Date.now() + seconds * 1000).toISOString() })
+    .eq("provider", "spotify");
+}
+
+/** Seconds left on a global Spotify cooldown, or 0. */
+export async function getSpotifyCooldownSeconds(): Promise<number> {
+  const db = createSupabaseServiceRoleClient();
+  const { data } = await db.from("api_rate_limits").select("retry_after_at").eq("provider", "spotify").maybeSingle();
+  if (!data?.retry_after_at) return 0;
+  const left = Math.ceil((new Date(data.retry_after_at).getTime() - Date.now()) / 1000);
+  return left > 0 ? left : 0;
 }

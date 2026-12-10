@@ -1,16 +1,16 @@
+export { SPOTIFY_ENDPOINTS, SpotifyClient, normalizeTrack, parseEntries } from "./adapter";
 export {
-  DEFAULT_SPOTIFY_ADAPTER_CONFIG,
-  SPOTIFY_ENDPOINTS,
-  SpotifyWebAdapter,
-} from "./adapter";
+  SpotifyApiError,
+  SpotifyRateLimitedError,
+  SpotifyReauthRequiredError,
+  isReauthError,
+} from "./errors";
 export type {
-  SpotifyAdapter,
-  SpotifyAdapterConfig,
-  SpotifyArtistRef,
-  SpotifyImage,
-  SpotifyItemSource,
-  SpotifyPageResult,
-  SpotifyPlaylistEntry,
+  LibraryEntry,
+  NormalizedTrack,
+  SpotifyClientOptions,
+  SpotifyMe,
+  SpotifyPage,
   SpotifyPlaylistSummary,
-  SpotifyTrackPayload,
+  SpotifyTokenProvider,
 } from "./types";

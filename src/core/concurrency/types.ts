@@ -1,34 +1,13 @@
-import type {
-  ExternalProviderName,
-  SyncJobStatus,
-  SyncJobType,
-} from "@/lib/supabase/database.types";
+export const PRESENCE_CHANNEL = "sleeve:online";
+export const HEARTBEAT_TIMEOUT_SECONDS = 60;
+export const SPOTIFY_MAX_CONCURRENT_SYNCS = 3;
 
-export interface ActivePresenceSnapshot {
-  activeUserCount: number;
-  channelName: string;
-  observedAtIso: string;
+export type SlotStatus = "running" | "queued" | "paused" | "completed" | "failed";
+
+export interface SlotClaim {
+  status: SlotStatus;
+  /** 0 when running; 1-based position in the cooperative queue when queued. */
+  queuePosition: number;
 }
 
-export interface SyncJobCheckpoint {
-  jobId: string;
-  userId: string;
-  jobType: SyncJobType;
-  status: SyncJobStatus;
-  totalItems: number;
-  processedItems: number;
-  cursorOffset: number;
-  queuePosition: number | null;
-}
-
-export interface ProviderPermit {
-  provider: ExternalProviderName;
-  acquiredAtMs: number;
-  release: () => Promise<void>;
-}
-
-export interface ConcurrencyCoordinator {
-  getActiveUserCount(): Promise<ActivePresenceSnapshot>;
-  enqueueSyncJob(userId: string, jobType: SyncJobType, totalItems: number): Promise<SyncJobCheckpoint>;
-  acquireProviderPermit(provider: ExternalProviderName): Promise<ProviderPermit>;
-}
+export type SlotReleaseStatus = "completed" | "paused" | "failed";

@@ -1,15 +1,47 @@
 "use client";
 
-import { ArrowUpRight, Disc3, Layers, Radio, ShieldCheck } from "lucide-react";
+import { ArrowRight, ArrowUpRight, Disc3, Layers, Radio, ShieldCheck } from "lucide-react";
 import Link from "next/link";
-import { useState } from "react";
-import { LocaleToggle, TactileButton, ThemeToggle } from "@/components/ui";
+import { useEffect, useState } from "react";
+import { LocaleToggle, ThemeToggle } from "@/components/ui";
 import { BRAND } from "@/config/brand";
 import { useLocale } from "@/lib/locale/LocaleProvider";
 
+type AuthErrorKey = "access_denied" | "invalid_state" | "config_missing" | "failed";
+
+function isAuthErrorKey(val: string | null): val is AuthErrorKey {
+  return (
+    val === "access_denied" ||
+    val === "invalid_state" ||
+    val === "config_missing" ||
+    val === "failed"
+  );
+}
+
 export function HomeShell() {
   const { t } = useLocale();
-  const [showPhaseHint, setShowPhaseHint] = useState(false);
+  const [isAuthenticated, setIsAuthenticated] = useState(false);
+  const [authError, setAuthError] = useState<AuthErrorKey | null>(null);
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const err = params.get("auth");
+    if (isAuthErrorKey(err)) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      setAuthError(err);
+    }
+
+    let cancelled = false;
+    fetch("/api/auth/me", { cache: "no-store" })
+      .then((res) => {
+        if (!cancelled && res.ok) setIsAuthenticated(true);
+      })
+      .catch(() => undefined);
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   return (
     <div className="flex min-h-screen flex-col bg-bg text-text-primary">
@@ -23,6 +55,15 @@ export function HomeShell() {
           </div>
 
           <div className="flex items-center gap-2">
+            {isAuthenticated && (
+              <Link
+                href="/dashboard"
+                className="hifi-surface-transition inline-flex min-h-9 items-center gap-1 rounded-md border border-signal bg-signal px-3 py-1.5 font-mono text-xs font-medium text-signal-contrast hover:brightness-105"
+              >
+                <span>{t.nav.dashboard}</span>
+                <ArrowRight className="h-3.5 w-3.5" strokeWidth={1.75} />
+              </Link>
+            )}
             <Link
               href={BRAND.ROUTES.design}
               className="hifi-surface-transition hidden min-h-9 items-center gap-1 rounded-md border border-border bg-surface px-2.5 py-1.5 font-mono text-xs text-text-secondary hover:text-text-primary sm:inline-flex"
@@ -51,14 +92,24 @@ export function HomeShell() {
           </p>
 
           <div className="flex flex-wrap items-center gap-3 pt-2">
-            <TactileButton
-              variant="signal"
-              size="lg"
-              onClick={() => setShowPhaseHint((prev) => !prev)}
-            >
-              <Disc3 className="h-4 w-4" strokeWidth={1.75} />
-              <span>{t.home.connectSpotify}</span>
-            </TactileButton>
+            {isAuthenticated ? (
+              <Link
+                href="/dashboard"
+                className="hifi-surface-transition inline-flex min-h-12 items-center gap-2 rounded-md border border-signal bg-signal px-5 py-2.5 text-sm font-medium text-signal-contrast hover:brightness-105 active:translate-y-[1px] sm:text-base"
+              >
+                <Disc3 className="h-4 w-4" strokeWidth={1.75} />
+                <span>{t.home.openDashboard}</span>
+                <ArrowRight className="h-4 w-4" strokeWidth={1.75} />
+              </Link>
+            ) : (
+              <a
+                href="/api/auth/spotify/login"
+                className="hifi-surface-transition inline-flex min-h-12 items-center gap-2 rounded-md border border-signal bg-signal px-5 py-2.5 text-sm font-medium text-signal-contrast hover:brightness-105 active:translate-y-[1px] sm:text-base"
+              >
+                <Disc3 className="h-4 w-4" strokeWidth={1.75} />
+                <span>{t.home.connectSpotify}</span>
+              </a>
+            )}
 
             <Link
               href={BRAND.ROUTES.design}
@@ -69,9 +120,12 @@ export function HomeShell() {
             </Link>
           </div>
 
-          {showPhaseHint && (
-            <p className="inline-block rounded-md border border-border bg-surface px-3 py-2 font-mono text-xs text-text-secondary">
-              {t.home.connectPhaseHint}
+          {authError && (
+            <p
+              role="alert"
+              className="inline-block rounded-md border border-signal/50 bg-surface px-3.5 py-2 font-mono text-xs text-signal"
+            >
+              {t.home.authErrors[authError]}
             </p>
           )}
         </section>

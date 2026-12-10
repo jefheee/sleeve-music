@@ -163,69 +163,94 @@ const MOCK_PLAYLISTS: MockPlaylistOption[] = [
 ];
 
 interface StagedItem {
-  trackTitle: string;
-  playlistId: string;
-  playlistName: string;
+  readonly id: string;
+  readonly trackId: string;
+  readonly trackTitle: string;
+  readonly targetPlaylistId: string;
+  readonly targetPlaylistName: string;
 }
 
 export function DesignShowcase() {
   const { locale, t } = useLocale();
   const [trackIndex, setTrackIndex] = useState(0);
   const [isPlaying, setIsPlaying] = useState(true);
+  const [selectedPlaylistId, setSelectedPlaylistId] = useState<string | null>(null);
   const [staged, setStaged] = useState<StagedItem[]>([]);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
   const currentTrack = MOCK_TRACKS[trackIndex];
 
+  const sortedPlaylists = [...MOCK_PLAYLISTS].sort(
+    (a, b) =>
+      (b.affinityByTrack[currentTrack.id] ?? 0) -
+      (a.affinityByTrack[currentTrack.id] ?? 0),
+  );
+
   const handleCycleTrack = () => {
     setTrackIndex((prev) => (prev + 1) % MOCK_TRACKS.length);
+    setSelectedPlaylistId(null);
     setStatusMessage(null);
   };
 
   const handleTogglePlaylist = (playlist: MockPlaylistOption) => {
     setStatusMessage(null);
-    setStaged((prev) => {
-      const exists = prev.some(
-        (item) =>
-          item.playlistId === playlist.id &&
-          item.trackTitle === currentTrack.title,
-      );
-      if (exists) {
-        return prev.filter(
+    const exists = staged.some(
+      (item) =>
+        item.targetPlaylistId === playlist.id &&
+        item.trackId === currentTrack.id,
+    );
+
+    if (exists) {
+      setSelectedPlaylistId(null);
+      setStaged((prev) =>
+        prev.filter(
           (item) =>
             !(
-              item.playlistId === playlist.id &&
-              item.trackTitle === currentTrack.title
+              item.targetPlaylistId === playlist.id &&
+              item.trackId === currentTrack.id
             ),
-        );
-      }
-      return [
-        ...prev,
-        {
-          trackTitle: currentTrack.title,
-          playlistId: playlist.id,
-          playlistName: playlist.name,
-        },
-      ];
-    });
+        ),
+      );
+      return;
+    }
+
+    setSelectedPlaylistId(playlist.id);
+    setStaged((prev) => [
+      ...prev,
+      Object.freeze({
+        id: `${currentTrack.id}:${playlist.id}`,
+        trackId: currentTrack.id,
+        trackTitle: currentTrack.title,
+        targetPlaylistId: playlist.id,
+        targetPlaylistName: playlist.name,
+      }),
+    ]);
   };
 
   const handleUndo = () => {
-    setStaged((prev) => prev.slice(0, -1));
+    setStaged((prev) => {
+      const removed = prev[prev.length - 1];
+      if (removed && removed.targetPlaylistId === selectedPlaylistId) {
+        setSelectedPlaylistId(null);
+      }
+      return prev.slice(0, -1);
+    });
   };
 
   const handleClear = () => {
+    setSelectedPlaylistId(null);
     setStaged([]);
   };
 
   const handleApply = () => {
+    setSelectedPlaylistId(null);
     setStaged([]);
     setStatusMessage(t.design.appliedMock);
   };
 
   const lastSummary =
     staged.length > 0
-      ? `${staged[staged.length - 1].trackTitle} -> ${staged[staged.length - 1].playlistName}`
+      ? `${staged[staged.length - 1].trackTitle} -> ${staged[staged.length - 1].targetPlaylistName}`
       : undefined;
 
   return (
@@ -258,7 +283,11 @@ export function DesignShowcase() {
         </div>
       </header>
 
-      <main className="mx-auto flex max-w-5xl flex-col gap-10 px-4 py-8 pb-32 sm:px-6 sm:py-12">
+      <main
+        className={`mx-auto flex max-w-5xl flex-col gap-10 px-4 py-8 sm:px-6 sm:py-12 ${
+          staged.length > 0 ? "pb-28" : "pb-12"
+        }`}
+      >
         <section className="flex flex-col gap-4 border-b border-border pb-8 sm:flex-row sm:items-end sm:justify-between">
           <div className="max-w-2xl space-y-2">
             <p className="font-mono text-xs uppercase tracking-widest text-signal">
@@ -310,16 +339,18 @@ export function DesignShowcase() {
             </div>
 
             <div className="flex flex-col gap-2.5">
-              {MOCK_PLAYLISTS.map((playlist) => {
-                const isActive = staged.some(
-                  (item) =>
-                    item.playlistId === playlist.id &&
-                    item.trackTitle === currentTrack.title,
-                );
+              {sortedPlaylists.map((playlist, idx) => {
+                const isActive =
+                  selectedPlaylistId === playlist.id ||
+                  staged.some(
+                    (item) =>
+                      item.targetPlaylistId === playlist.id &&
+                      item.trackId === currentTrack.id,
+                  );
                 return (
                   <PlaylistPill
                     key={playlist.id}
-                    shortcut={playlist.shortcut}
+                    shortcut={idx + 1}
                     name={playlist.name}
                     affinityPercent={playlist.affinityByTrack[currentTrack.id]}
                     reason={playlist.reasonByTrack[currentTrack.id][locale]}

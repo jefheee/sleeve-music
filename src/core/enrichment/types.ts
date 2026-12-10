@@ -8,19 +8,31 @@ export type EnrichmentSourceId =
   | "itunes"
   | "wikidata";
 
-export type MacroGenre =
-  | "rock"
-  | "post-punk"
-  | "electronic"
-  | "hip-hop"
-  | "pop"
-  | "jazz"
-  | "classical"
-  | "folk-world"
-  | "metal"
-  | "rnb-soul"
-  | "latin-brazilian"
-  | "other";
+export const MACRO_GENRES = [
+  "electronic",
+  "rock",
+  "post-punk",
+  "pop",
+  "hip-hop",
+  "r-and-b",
+  "mpb",
+  "sertanejo",
+  "funk-br",
+  "pagode-samba",
+  "jazz",
+  "classical",
+  "metal",
+  "indie",
+  "folk-country",
+  "latin",
+  "j-pop",
+  "k-pop",
+  "ambient",
+  "slavic-eastern",
+  "other",
+] as const;
+
+export type MacroGenre = (typeof MACRO_GENRES)[number];
 
 export interface AcousticFeatures {
   danceability: number;
@@ -61,7 +73,7 @@ export interface EnrichmentPatch {
   communityTags?: WeightedTag[];
   audioFeatures?: Partial<AcousticFeatures>;
   /** Permanent Deezer numeric track ID only — never store temporary MP3 URLs. */
-  deezerTrackId?: string | null;
+  deezerTrackId?: number | null;
   itunesPreviewUrl?: string | null;
   recordLabel?: string | null;
 }

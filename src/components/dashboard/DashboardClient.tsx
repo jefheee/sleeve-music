@@ -4,20 +4,34 @@ import { motion } from "framer-motion";
 import {
   AlertTriangle,
   Archive,
+  ChevronDown,
+  ChevronUp,
   Copy,
+  Cpu,
   Disc3,
   Download,
   LogOut,
   Pause,
   RefreshCw,
   Search,
+  Sparkles,
   Upload,
 } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { LocaleToggle, TactileButton, ThemeToggle } from "@/components/ui";
+import {
+  ConfidenceBadge,
+  LocaleToggle,
+  TactileButton,
+  ThemeToggle,
+} from "@/components/ui";
 import { BRAND } from "@/config/brand";
+import type {
+  OrphanClusterProposal,
+  PlaylistOutlier,
+  TrackRecommendation,
+} from "@/core/classifier/types";
 import { useLocale } from "@/lib/locale/LocaleProvider";
 import { HIFI_SPRING } from "@/lib/motion";
 import { useActivePresence } from "@/lib/realtime/useActivePresence";
@@ -50,13 +64,6 @@ interface DiagnosticsPayload {
     duplicateCount: number;
     lastSyncedAt: string | null;
   }[];
-  orphans: {
-    trackId: string;
-    title: string;
-    artists: string;
-    script: string;
-    country: string | null;
-  }[];
   duplicateGroups: {
     playlistId: string;
     playlistName: string;
@@ -71,6 +78,55 @@ interface DiagnosticsPayload {
   }[];
 }
 
+interface EnrichStatusPayload {
+  totalUserTracks: number;
+  completeCount: number;
+  partialCount: number;
+  pendingCount: number;
+  failedCount: number;
+  orphanPendingCount: number;
+  activeProviders: {
+    reccobeats: boolean;
+    lastfm: boolean;
+    musicbrainz: boolean;
+    deezer: boolean;
+    itunes: boolean;
+  };
+}
+
+interface OrphanRecItem {
+  spotifyTrackId: string;
+  title: string;
+  artists: string;
+  scriptDetected: string;
+  originCountry: string | null;
+  bpm: number | null;
+  macroGenres: string[];
+  microGenres: string[];
+  topRecommendations: TrackRecommendation[];
+  bestConfidence: "high" | "doubt" | "low";
+  bestScore: number;
+}
+
+interface RecommendationsPayload {
+  counts: {
+    totalOrphans: number;
+    highConfidence: number;
+    doubt: number;
+    unmatched: number;
+    totalOutliers: number;
+    totalClusters: number;
+  };
+  orphans: {
+    total: number;
+    offset: number;
+    limit: number;
+    items: OrphanRecItem[];
+  };
+  outliers: PlaylistOutlier[];
+  clusters: OrphanClusterProposal[];
+}
+
 interface SyncJobState {
   id: string;
   status: "queued" | "running" | "paused" | "completed" | "failed";
@@ -79,10 +135,11 @@ interface SyncJobState {
   queuePosition: number;
 }
 
-type DashboardTab = "playlists" | "orphans" | "duplicates";
+type DashboardTab = "playlists" | "orphans" | "outliers" | "clusters" | "duplicates";
+type ConfidenceFilter = "all" | "high" | "doubt" | "unmatched";
 
 const VU_BARS = 24;
-const ORPHAN_PAGE_SIZE = 50;
+const ORPHAN_PAGE_SIZE = 40;
 
 const SCRIPT_ABBR: Record<string, string> = {
   latin: "LAT",
@@ -95,15 +152,20 @@ const SCRIPT_ABBR: Record<string, string> = {
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 export function DashboardClient({ profile }: { profile: DashboardProfile }) {
-  const { t } = useLocale();
+  const { locale, t } = useLocale();
   const router = useRouter();
   const onlineCount = useActivePresence(profile.id);
 
   const [diagnostics, setDiagnostics] = useState<DiagnosticsPayload | null>(null);
+  const [enrichStatus, setEnrichStatus] = useState<EnrichStatusPayload | null>(null);
+  const [recommendations, setRecommendations] = useState<RecommendationsPayload | null>(null);
   const [loadingDiag, setLoadingDiag] = useState(true);
+
   const [activeTab, setActiveTab] = useState<DashboardTab>("playlists");
+  const [confidenceFilter, setConfidenceFilter] = useState<ConfidenceFilter>("all");
+  const [orphanLimit, setOrphanLimit] = useState(ORPHAN_PAGE_SIZE);
+  const [expandedClusters, setExpandedClusters] = useState<Set<string>>(new Set());
   const [searchQuery, setSearchQuery] = useState("");
-  const [orphanVisibleCount, setOrphanVisibleCount] = useState(ORPHAN_PAGE_SIZE);
   const [importOpen, setImportOpen] = useState(false);
 
   const [job, setJob] = useState<SyncJobState | null>(null);
@@ -113,7 +175,12 @@ export function DashboardClient({ profile }: { profile: DashboardProfile }) {
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
   const [reauthNeeded, setReauthNeeded] = useState(false);
 
-  const pauseRequestedRef = useRef(false);
+  const [isEnriching, setIsEnriching] = useState(false);
+  const [isRecomputing, setIsRecomputing] = useState(false);
+  const [enrichNotice, setEnrichNotice] = useState<string | null>(null);
+
+  const pauseSyncRef = useRef(false);
+  const pauseEnrichRef = useRef(false);
 
   const fetchDiagnostics = useCallback(async () => {
     try {
@@ -123,8 +190,7 @@ export function DashboardClient({ profile }: { profile: DashboardProfile }) {
         return;
       }
       if (res.ok) {
-        const data = (await res.json()) as DiagnosticsPayload;
-        setDiagnostics(data);
+        setDiagnostics((await res.json()) as DiagnosticsPayload);
       }
     } finally {
       setLoadingDiag(false);
@@ -138,36 +204,69 @@ export function DashboardClient({ profile }: { profile: DashboardProfile }) {
       const data = (await res.json()) as { job: SyncJobState | null };
       if (data.job) setJob(data.job);
     } catch {
-      // ignore transient status errors
+      // ignore transient errors
     }
   }, []);
 
+  const fetchEnrichStatus = useCallback(async () => {
+    try {
+      const res = await fetch("/api/enrich/status", { cache: "no-store" });
+      if (res.ok) {
+        setEnrichStatus((await res.json()) as EnrichStatusPayload);
+      }
+    } catch {
+      // ignore transient errors
+    }
+  }, []);
+
+  const fetchRecommendations = useCallback(
+    async (filter: ConfidenceFilter = confidenceFilter, limit: number = orphanLimit) => {
+      try {
+        const res = await fetch(
+          `/api/classifier/recommendations?confidence=${filter}&offset=0&limit=${limit}`,
+          { cache: "no-store" },
+        );
+        if (res.ok) {
+          setRecommendations((await res.json()) as RecommendationsPayload);
+        }
+      } catch {
+        // ignore transient errors
+      }
+    },
+    [confidenceFilter, orphanLimit],
+  );
+
   useEffect(() => {
     let active = true;
-    const loadInitial = async () => {
-      await Promise.all([fetchDiagnostics(), fetchSyncStatus()]);
+    const loadAll = async () => {
+      await Promise.all([
+        fetchDiagnostics(),
+        fetchSyncStatus(),
+        fetchEnrichStatus(),
+        fetchRecommendations("all", ORPHAN_PAGE_SIZE),
+      ]);
       if (!active) return;
     };
-    void loadInitial();
+    void loadAll();
     return () => {
       active = false;
     };
-  }, [fetchDiagnostics, fetchSyncStatus]);
+  }, [fetchDiagnostics, fetchSyncStatus, fetchEnrichStatus, fetchRecommendations]);
 
-  // Navigation guard while a sync is actively running (PlaylistWizard lesson)
+  // Navigation guard while sync or enrichment is actively running
   useEffect(() => {
-    if (!isSyncing) return;
+    if (!isSyncing && !isEnriching) return;
     const handler = (event: BeforeUnloadEvent) => {
       event.preventDefault();
       event.returnValue = t.dashboard.sync.navGuard;
     };
     window.addEventListener("beforeunload", handler);
     return () => window.removeEventListener("beforeunload", handler);
-  }, [isSyncing, t.dashboard.sync.navGuard]);
+  }, [isSyncing, isEnriching, t.dashboard.sync.navGuard]);
 
   const runSync = async () => {
     if (isSyncing) return;
-    pauseRequestedRef.current = false;
+    pauseSyncRef.current = false;
     setIsSyncing(true);
     setReauthNeeded(false);
     setSyncNotice(null);
@@ -218,7 +317,7 @@ export function DashboardClient({ profile }: { profile: DashboardProfile }) {
       ): Promise<boolean> => {
         let offset = initialOffset;
         for (;;) {
-          if (pauseRequestedRef.current) {
+          if (pauseSyncRef.current) {
             await fetch("/api/sync/cancel", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
@@ -256,9 +355,7 @@ export function DashboardClient({ profile }: { profile: DashboardProfile }) {
 
           if (data.status === "queued") {
             setJob((prev) =>
-              prev
-                ? { ...prev, status: "queued", queuePosition: data.queuePosition ?? 1 }
-                : prev,
+              prev ? { ...prev, status: "queued", queuePosition: data.queuePosition ?? 1 } : prev,
             );
             await sleep(2500);
             continue;
@@ -289,7 +386,6 @@ export function DashboardClient({ profile }: { profile: DashboardProfile }) {
         }
       };
 
-      // 1. Sync Liked Songs in chunks
       if (plan.likedTotal > 0 && plan.likedOffset < plan.likedTotal) {
         const ok = await runStepLoop(
           (offset) => ({ jobId: plan.jobId, kind: "liked", offset }),
@@ -298,7 +394,6 @@ export function DashboardClient({ profile }: { profile: DashboardProfile }) {
         if (!ok) return;
       }
 
-      // 2. Sync changed playlists in chunks
       for (const pl of plan.playlistsToSync) {
         const ok = await runStepLoop(
           (offset) => ({
@@ -313,7 +408,6 @@ export function DashboardClient({ profile }: { profile: DashboardProfile }) {
         if (!ok) return;
       }
 
-      // 3. Finalize job and release semaphore slot
       await fetch("/api/sync/step", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -321,17 +415,10 @@ export function DashboardClient({ profile }: { profile: DashboardProfile }) {
       });
 
       setJob((prev) =>
-        prev
-          ? {
-              ...prev,
-              status: "completed",
-              processedItems: prev.totalItems,
-              queuePosition: 0,
-            }
-          : prev,
+        prev ? { ...prev, status: "completed", processedItems: prev.totalItems, queuePosition: 0 } : prev,
       );
       setSyncNotice(t.dashboard.sync.completedNotice);
-      await fetchDiagnostics();
+      await Promise.all([fetchDiagnostics(), fetchEnrichStatus(), fetchRecommendations()]);
     } catch {
       setSyncNotice(t.dashboard.sync.errorNotice);
     } finally {
@@ -339,8 +426,72 @@ export function DashboardClient({ profile }: { profile: DashboardProfile }) {
     }
   };
 
-  const handlePause = () => {
-    pauseRequestedRef.current = true;
+  const runEnrichment = async () => {
+    if (isEnriching) return;
+    pauseEnrichRef.current = false;
+    setIsEnriching(true);
+    setEnrichNotice(null);
+
+    try {
+      for (;;) {
+        if (pauseEnrichRef.current) break;
+        const res = await fetch("/api/enrich/step", { method: "POST" });
+        if (!res.ok) {
+          setEnrichNotice(t.dashboard.enrich.errorNotice);
+          break;
+        }
+        const data = (await res.json()) as {
+          processed: number;
+          remainingPending: number;
+          done: boolean;
+        };
+        await fetchEnrichStatus();
+        if (data.done || data.processed === 0) break;
+      }
+      await fetchRecommendations();
+    } catch {
+      setEnrichNotice(t.dashboard.enrich.errorNotice);
+    } finally {
+      setIsEnriching(false);
+    }
+  };
+
+  const runRecompute = async () => {
+    if (isRecomputing) return;
+    setIsRecomputing(true);
+    setEnrichNotice(null);
+    try {
+      const res = await fetch("/api/classifier/recompute", { method: "POST" });
+      if (res.ok) {
+        setEnrichNotice(t.dashboard.enrich.recomputedNotice);
+        await fetchRecommendations(confidenceFilter, orphanLimit);
+      } else {
+        setEnrichNotice(t.dashboard.enrich.errorNotice);
+      }
+    } finally {
+      setIsRecomputing(false);
+    }
+  };
+
+  const handleFilterChange = (next: ConfidenceFilter) => {
+    setConfidenceFilter(next);
+    setOrphanLimit(ORPHAN_PAGE_SIZE);
+    void fetchRecommendations(next, ORPHAN_PAGE_SIZE);
+  };
+
+  const handleLoadMoreOrphans = () => {
+    const nextLimit = orphanLimit + ORPHAN_PAGE_SIZE;
+    setOrphanLimit(nextLimit);
+    void fetchRecommendations(confidenceFilter, nextLimit);
+  };
+
+  const toggleClusterExpand = (clusterId: string) => {
+    setExpandedClusters((prev) => {
+      const next = new Set(prev);
+      if (next.has(clusterId)) next.delete(clusterId);
+      else next.add(clusterId);
+      return next;
+    });
   };
 
   const handleLogout = async () => {
@@ -368,7 +519,7 @@ export function DashboardClient({ profile }: { profile: DashboardProfile }) {
       body: JSON.stringify({ excludedFromAuto: nextExcluded }),
     });
     if (res.ok) {
-      void fetchDiagnostics();
+      await Promise.all([fetchDiagnostics(), fetchRecommendations()]);
     }
   };
 
@@ -379,13 +530,28 @@ export function DashboardClient({ profile }: { profile: DashboardProfile }) {
     return list.filter((p) => p.name.toLowerCase().includes(q));
   }, [diagnostics?.playlists, searchQuery]);
 
+  const outliersByPlaylist = useMemo(() => {
+    const map = new Map<string, { playlistName: string; items: PlaylistOutlier[] }>();
+    for (const o of recommendations?.outliers ?? []) {
+      const entry = map.get(o.playlistId) ?? { playlistName: o.playlistName, items: [] };
+      entry.items.push(o);
+      map.set(o.playlistId, entry);
+    }
+    return [...map.entries()];
+  }, [recommendations?.outliers]);
+
   const progressRatio =
     job && job.totalItems > 0
       ? Math.min(1, job.processedItems / job.totalItems)
       : job?.status === "completed"
         ? 1
         : 0;
-  const filledBars = Math.round(progressRatio * VU_BARS);
+  const filledSyncBars = Math.round(progressRatio * VU_BARS);
+
+  const enrichedDone = (enrichStatus?.completeCount ?? 0) + (enrichStatus?.partialCount ?? 0);
+  const enrichTotal = enrichStatus?.totalUserTracks ?? 0;
+  const enrichRatio = enrichTotal > 0 ? Math.min(1, enrichedDone / enrichTotal) : 0;
+  const filledEnrichBars = Math.round(enrichRatio * VU_BARS);
 
   const summary = diagnostics?.summary ?? {
     likedCount: 0,
@@ -395,9 +561,15 @@ export function DashboardClient({ profile }: { profile: DashboardProfile }) {
     playlistCount: 0,
     monitoredPlaylistCount: 0,
   };
-
   const totalDuplicates = summary.exactDuplicateCount + summary.semanticDuplicateCount;
-  const visibleOrphans = (diagnostics?.orphans ?? []).slice(0, orphanVisibleCount);
+  const counts = recommendations?.counts ?? {
+    totalOrphans: summary.orphanCount,
+    highConfidence: 0,
+    doubt: 0,
+    unmatched: 0,
+    totalOutliers: 0,
+    totalClusters: 0,
+  };
 
   return (
     <div className="flex min-h-screen flex-col bg-bg text-text-primary">
@@ -406,9 +578,7 @@ export function DashboardClient({ profile }: { profile: DashboardProfile }) {
           <div className="flex items-center gap-3">
             <Link href="/" className="flex items-center gap-2">
               <Disc3 className="h-5 w-5 text-signal" strokeWidth={1.75} />
-              <span className="font-serif text-2xl tracking-tight">
-                {BRAND.APP_NAME}
-              </span>
+              <span className="font-serif text-2xl tracking-tight">{BRAND.APP_NAME}</span>
             </Link>
 
             {onlineCount > 0 && (
@@ -416,9 +586,7 @@ export function DashboardClient({ profile }: { profile: DashboardProfile }) {
                 <span className="h-1.5 w-1.5 rounded-full bg-emerald-600 dark:bg-emerald-400" />
                 <span>
                   {onlineCount}{" "}
-                  {onlineCount === 1
-                    ? t.dashboard.onlineSingular
-                    : t.dashboard.onlinePlural}
+                  {onlineCount === 1 ? t.dashboard.onlineSingular : t.dashboard.onlinePlural}
                 </span>
               </span>
             )}
@@ -458,7 +626,7 @@ export function DashboardClient({ profile }: { profile: DashboardProfile }) {
         </div>
       </header>
 
-      <main className="mx-auto flex w-full max-w-6xl flex-1 flex-col gap-6 px-4 py-6 sm:px-6 sm:py-8">
+      <main className="mx-auto flex w-full max-w-6xl flex-1 flex-col gap-6 px-4 py-6 pb-20 sm:px-6 sm:py-8">
         {reauthNeeded && (
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-signal bg-surface px-4 py-3">
             <div className="flex items-center gap-2.5 text-sm text-text-primary">
@@ -474,27 +642,34 @@ export function DashboardClient({ profile }: { profile: DashboardProfile }) {
           </div>
         )}
 
-        {/* Progressive Sync Block */}
-        <section className="hifi-surface-transition rounded-lg border border-border bg-surface p-4 sm:p-6">
-          <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-            <div className="space-y-1">
-              <p className="font-mono text-[11px] uppercase tracking-widest text-signal">
-                {t.dashboard.sync.eyebrow}
-              </p>
-              <h1 className="font-serif text-3xl leading-none tracking-tight sm:text-4xl">
-                {t.dashboard.sync.title}
-              </h1>
-            </div>
+        {/* Sync + Enrichment Engine Grid */}
+        <div className="grid gap-4 lg:grid-cols-2">
+          {/* Progressive Sync Block */}
+          <section className="hifi-surface-transition flex flex-col justify-between rounded-lg border border-border bg-surface p-4 sm:p-5">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="space-y-1">
+                <p className="font-mono text-[10px] uppercase tracking-widest text-signal">
+                  {t.dashboard.sync.eyebrow}
+                </p>
+                <h1 className="font-serif text-3xl leading-none tracking-tight">
+                  {t.dashboard.sync.title}
+                </h1>
+              </div>
 
-            <div className="flex flex-wrap items-center gap-2">
               {isSyncing ? (
-                <TactileButton variant="danger" size="md" onClick={handlePause}>
-                  <Pause className="h-4 w-4" strokeWidth={1.75} />
+                <TactileButton
+                  variant="danger"
+                  size="sm"
+                  onClick={() => {
+                    pauseSyncRef.current = true;
+                  }}
+                >
+                  <Pause className="h-3.5 w-3.5" strokeWidth={1.75} />
                   <span>{t.dashboard.sync.pauseBtn}</span>
                 </TactileButton>
               ) : (
-                <TactileButton variant="signal" size="md" onClick={runSync}>
-                  <RefreshCw className="h-4 w-4" strokeWidth={1.75} />
+                <TactileButton variant="signal" size="sm" onClick={runSync}>
+                  <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.75} />
                   <span>
                     {job?.status === "paused"
                       ? t.dashboard.sync.resumeBtn
@@ -503,61 +678,159 @@ export function DashboardClient({ profile }: { profile: DashboardProfile }) {
                 </TactileButton>
               )}
             </div>
-          </div>
 
-          <div className="mt-4 space-y-2.5">
-            <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-xs tabular-nums text-text-secondary">
-              <span>
-                {job?.status === "queued"
-                  ? `${t.dashboard.sync.queuedPrefix} #${job.queuePosition}`
-                  : cooldownSec > 0
-                    ? `${t.dashboard.sync.rateLimitedPrefix} ${cooldownSec}${t.dashboard.sync.secondsShort}`
-                    : isSyncing
-                      ? t.dashboard.sync.syncingLabel
-                      : syncNotice || t.dashboard.sync.emptyHint}
-              </span>
-
-              {job && job.totalItems > 0 && (
-                <span className="text-text-primary">
-                  {job.processedItems.toLocaleString()} /{" "}
-                  {job.totalItems.toLocaleString()} {t.dashboard.sync.tracksUnit}
+            <div className="mt-4 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] tabular-nums text-text-secondary">
+                <span className="truncate">
+                  {job?.status === "queued"
+                    ? `${t.dashboard.sync.queuedPrefix} #${job.queuePosition}`
+                    : cooldownSec > 0
+                      ? `${t.dashboard.sync.rateLimitedPrefix} ${cooldownSec}${t.dashboard.sync.secondsShort}`
+                      : isSyncing
+                        ? t.dashboard.sync.syncingLabel
+                        : syncNotice || t.dashboard.sync.emptyHint}
                 </span>
-              )}
-            </div>
+                {job && job.totalItems > 0 && (
+                  <span className="shrink-0 text-text-primary">
+                    {job.processedItems.toLocaleString()} / {job.totalItems.toLocaleString()}
+                  </span>
+                )}
+              </div>
 
-            <div
-              className="flex items-center gap-[3px] rounded-md border border-border bg-bg p-2"
-              role="progressbar"
-              aria-valuemin={0}
-              aria-valuemax={100}
-              aria-valuenow={Math.round(progressRatio * 100)}
-            >
-              {Array.from({ length: VU_BARS }).map((_, idx) => {
-                const filled = idx < filledBars;
-                const peak = idx >= VU_BARS - 3;
-                return (
+              <div className="flex items-center gap-[3px] rounded-md border border-border bg-bg p-1.5">
+                {Array.from({ length: VU_BARS }).map((_, idx) => (
                   <span
                     key={idx}
                     className={cn(
-                      "h-3.5 flex-1 rounded-[1px] transition-colors duration-200",
-                      filled
-                        ? peak
+                      "h-3 flex-1 rounded-[1px] transition-colors duration-200",
+                      idx < filledSyncBars
+                        ? idx >= VU_BARS - 3
                           ? "bg-signal"
                           : "bg-text-primary"
                         : "bg-border",
                     )}
                   />
-                );
-              })}
+                ))}
+              </div>
+
+              {skippedCacheCount !== null && skippedCacheCount > 0 && (
+                <p className="font-mono text-[10px] tabular-nums text-text-secondary">
+                  {skippedCacheCount} {t.dashboard.sync.skippedCache}
+                </p>
+              )}
+            </div>
+          </section>
+
+          {/* Smart Enrichment & Classifier Block */}
+          <section className="hifi-surface-transition flex flex-col justify-between rounded-lg border border-border bg-surface p-4 sm:p-5">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="space-y-1">
+                <p className="font-mono text-[10px] uppercase tracking-widest text-text-secondary">
+                  {t.dashboard.enrich.eyebrow}
+                </p>
+                <h2 className="font-serif text-3xl leading-none tracking-tight">
+                  {t.dashboard.enrich.title}
+                </h2>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {isEnriching ? (
+                  <TactileButton
+                    variant="danger"
+                    size="sm"
+                    onClick={() => {
+                      pauseEnrichRef.current = true;
+                    }}
+                  >
+                    <Pause className="h-3.5 w-3.5" strokeWidth={1.75} />
+                    <span>{t.dashboard.enrich.pauseBtn}</span>
+                  </TactileButton>
+                ) : (
+                  <TactileButton
+                    variant="primary"
+                    size="sm"
+                    onClick={runEnrichment}
+                    disabled={(enrichStatus?.pendingCount ?? 0) + (enrichStatus?.failedCount ?? 0) === 0}
+                  >
+                    <Sparkles className="h-3.5 w-3.5" strokeWidth={1.75} />
+                    <span>{t.dashboard.enrich.startBtn}</span>
+                  </TactileButton>
+                )}
+
+                <TactileButton
+                  variant="ghost"
+                  size="sm"
+                  onClick={runRecompute}
+                  disabled={isRecomputing}
+                >
+                  <Cpu className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  <span>
+                    {isRecomputing
+                      ? t.dashboard.enrich.recomputingBtn
+                      : t.dashboard.enrich.recomputeBtn}
+                  </span>
+                </TactileButton>
+              </div>
             </div>
 
-            {skippedCacheCount !== null && skippedCacheCount > 0 && (
-              <p className="font-mono text-[11px] tabular-nums text-text-secondary">
-                {skippedCacheCount} {t.dashboard.sync.skippedCache}
-              </p>
-            )}
-          </div>
-        </section>
+            <div className="mt-4 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] tabular-nums text-text-secondary">
+                <span className="truncate">
+                  {enrichNotice
+                    ? enrichNotice
+                    : enrichTotal > 0 && enrichedDone >= enrichTotal
+                      ? t.dashboard.enrich.allEnriched
+                      : `${enrichedDone.toLocaleString()} / ${enrichTotal.toLocaleString()} ${t.dashboard.enrich.progressSuffix}`}
+                </span>
+                {(enrichStatus?.orphanPendingCount ?? 0) > 0 && (
+                  <span className="shrink-0 text-signal">
+                    {enrichStatus?.orphanPendingCount} {t.dashboard.enrich.pendingOrphans}
+                  </span>
+                )}
+              </div>
+
+              <div className="flex items-center gap-[3px] rounded-md border border-border bg-bg p-1.5">
+                {Array.from({ length: VU_BARS }).map((_, idx) => (
+                  <span
+                    key={idx}
+                    className={cn(
+                      "h-3 flex-1 rounded-[1px] transition-colors duration-200",
+                      idx < filledEnrichBars
+                        ? idx >= VU_BARS - 3
+                          ? "bg-signal"
+                          : "bg-text-primary"
+                        : "bg-border",
+                    )}
+                  />
+                ))}
+              </div>
+
+              {enrichStatus && (
+                <div className="flex flex-wrap items-center gap-1.5 pt-0.5 font-mono text-[10px] uppercase tracking-wider">
+                  <span className="text-text-secondary">{t.dashboard.enrich.providersLabel}:</span>
+                  {(["reccobeats", "musicbrainz", "deezer", "itunes", "lastfm"] as const).map(
+                    (prov) => {
+                      const active = enrichStatus.activeProviders[prov];
+                      return (
+                        <span
+                          key={prov}
+                          className={cn(
+                            "rounded-sm border px-1.5 py-0.5",
+                            active
+                              ? "border-border bg-bg text-text-primary"
+                              : "border-border/50 bg-transparent text-text-secondary/50 line-through",
+                          )}
+                        >
+                          {prov}
+                        </span>
+                      );
+                    },
+                  )}
+                </div>
+              )}
+            </div>
+          </section>
+        </div>
 
         {/* 4 Editorial X-Ray Cards */}
         <section className="grid grid-cols-2 gap-3 lg:grid-cols-4">
@@ -609,39 +882,45 @@ export function DashboardClient({ profile }: { profile: DashboardProfile }) {
 
         {/* Clean Tabs with Framer Motion layoutId */}
         <section className="space-y-4">
-          <div className="flex items-center gap-1 border-b border-border">
-            {(["playlists", "orphans", "duplicates"] as DashboardTab[]).map((tab) => {
-              const active = activeTab === tab;
-              const badge =
-                tab === "playlists"
-                  ? summary.playlistCount
-                  : tab === "orphans"
-                    ? summary.orphanCount
-                    : totalDuplicates;
-              return (
-                <button
-                  key={tab}
-                  type="button"
-                  onClick={() => setActiveTab(tab)}
-                  className={cn(
-                    "relative flex min-h-11 cursor-pointer items-center gap-2 px-3.5 py-2 text-sm font-medium transition-colors",
-                    active ? "text-text-primary" : "text-text-secondary hover:text-text-primary",
-                  )}
-                >
-                  <span>{t.dashboard.tabs[tab]}</span>
-                  <span className="font-mono text-[11px] tabular-nums text-text-secondary">
-                    {badge}
-                  </span>
-                  {active && (
-                    <motion.span
-                      layoutId="dashboard-tab-indicator"
-                      transition={HIFI_SPRING}
-                      className="absolute inset-x-0 bottom-0 h-[2px] bg-signal"
-                    />
-                  )}
-                </button>
-              );
-            })}
+          <div className="flex items-center gap-1 overflow-x-auto border-b border-border">
+            {(["playlists", "orphans", "outliers", "clusters", "duplicates"] as DashboardTab[]).map(
+              (tab) => {
+                const active = activeTab === tab;
+                const badge =
+                  tab === "playlists"
+                    ? summary.playlistCount
+                    : tab === "orphans"
+                      ? counts.totalOrphans
+                      : tab === "outliers"
+                        ? counts.totalOutliers
+                        : tab === "clusters"
+                          ? counts.totalClusters
+                          : totalDuplicates;
+                return (
+                  <button
+                    key={tab}
+                    type="button"
+                    onClick={() => setActiveTab(tab)}
+                    className={cn(
+                      "relative flex min-h-11 shrink-0 cursor-pointer items-center gap-2 px-3.5 py-2 text-sm font-medium transition-colors",
+                      active ? "text-text-primary" : "text-text-secondary hover:text-text-primary",
+                    )}
+                  >
+                    <span>{t.dashboard.tabs[tab]}</span>
+                    <span className="font-mono text-[11px] tabular-nums text-text-secondary">
+                      {badge}
+                    </span>
+                    {active && (
+                      <motion.span
+                        layoutId="dashboard-tab-indicator"
+                        transition={HIFI_SPRING}
+                        className="absolute inset-x-0 bottom-0 h-[2px] bg-signal"
+                      />
+                    )}
+                  </button>
+                );
+              },
+            )}
           </div>
 
           {/* TAB 1: PLAYLISTS */}
@@ -671,11 +950,7 @@ export function DashboardClient({ profile }: { profile: DashboardProfile }) {
                     <span>{t.dashboard.playlists.exportAllZip}</span>
                   </a>
 
-                  <TactileButton
-                    variant="ghost"
-                    size="sm"
-                    onClick={() => setImportOpen(true)}
-                  >
+                  <TactileButton variant="ghost" size="sm" onClick={() => setImportOpen(true)}>
                     <Upload className="h-3.5 w-3.5" strokeWidth={1.75} />
                     <span>{t.dashboard.playlists.importCsv}</span>
                   </TactileButton>
@@ -745,70 +1020,297 @@ export function DashboardClient({ profile }: { profile: DashboardProfile }) {
             </div>
           )}
 
-          {/* TAB 2: ORPHANS */}
+          {/* TAB 2: ORPHANS WITH 5-SIGNAL RECOMMENDATIONS */}
           {activeTab === "orphans" && (
-            <div className="space-y-3">
-              <p className="font-mono text-xs text-text-secondary">
-                {t.dashboard.orphans.hint}
-              </p>
+            <div className="space-y-4">
+              <p className="font-mono text-xs text-text-secondary">{t.dashboard.orphans.hint}</p>
 
-              {visibleOrphans.length === 0 ? (
+              <div className="flex flex-wrap gap-2">
+                {(
+                  [
+                    ["all", `${t.dashboard.orphans.filterAll} (${counts.totalOrphans})`],
+                    ["high", `${t.dashboard.orphans.filterHigh} (${counts.highConfidence})`],
+                    ["doubt", `${t.dashboard.orphans.filterDoubt} (${counts.doubt})`],
+                    ["unmatched", `${t.dashboard.orphans.filterUnmatched} (${counts.unmatched})`],
+                  ] as [ConfidenceFilter, string][]
+                ).map(([key, label]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => handleFilterChange(key)}
+                    className={cn(
+                      "hifi-surface-transition min-h-9 cursor-pointer rounded-sm border px-3 py-1 font-mono text-xs tabular-nums",
+                      confidenceFilter === key
+                        ? "border-signal bg-signal text-signal-contrast"
+                        : "border-border bg-surface text-text-secondary hover:text-text-primary",
+                    )}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+
+              {(recommendations?.orphans.items ?? []).length === 0 ? (
                 <p className="rounded-lg border border-border bg-surface px-4 py-8 text-center font-mono text-xs text-text-secondary">
                   {t.dashboard.orphans.empty}
                 </p>
               ) : (
                 <>
-                  <div className="divide-y divide-border overflow-hidden rounded-lg border border-border bg-surface">
-                    {visibleOrphans.map((track) => (
-                      <div
-                        key={track.trackId}
-                        className="flex items-center justify-between gap-3 px-4 py-3"
-                      >
-                        <div className="min-w-0 flex-1">
-                          <p className="truncate font-medium text-text-primary">
-                            {track.title}
-                          </p>
-                          <p className="truncate text-xs text-text-secondary">
-                            {track.artists}
-                          </p>
-                        </div>
+                  <div className="space-y-3">
+                    {(recommendations?.orphans.items ?? []).map((item) => {
+                      const top1 = item.topRecommendations[0];
+                      return (
+                        <article
+                          key={item.spotifyTrackId}
+                          className="hifi-surface-transition rounded-lg border border-border bg-surface p-4"
+                        >
+                          <div className="flex flex-wrap items-start justify-between gap-3">
+                            <div className="min-w-0 flex-1 space-y-1">
+                              <h3 className="truncate font-medium text-text-primary">
+                                {item.title}
+                              </h3>
+                              <p className="truncate text-xs text-text-secondary">{item.artists}</p>
 
-                        <span className="shrink-0 rounded-sm border border-border bg-bg px-2 py-0.5 font-mono text-[11px] uppercase tracking-wider text-text-secondary">
-                          {SCRIPT_ABBR[track.script] ?? track.script.toUpperCase()}
-                          {track.country ? ` · ${track.country}` : ""}
-                        </span>
-                      </div>
-                    ))}
+                              <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                                {item.macroGenres[0] && (
+                                  <span className="rounded-sm bg-text-primary px-1.5 py-0.5 font-mono text-[10px] uppercase tracking-wider text-bg">
+                                    {item.macroGenres[0]}
+                                  </span>
+                                )}
+                                {item.microGenres.map((mic) => (
+                                  <span
+                                    key={mic}
+                                    className="rounded-sm border border-border bg-bg px-1.5 py-0.5 font-mono text-[10px] text-text-secondary"
+                                  >
+                                    {mic}
+                                  </span>
+                                ))}
+                                <span className="rounded-sm border border-border bg-bg px-1.5 py-0.5 font-mono text-[10px] uppercase tabular-nums text-text-secondary">
+                                  {SCRIPT_ABBR[item.scriptDetected] ?? item.scriptDetected}
+                                  {item.originCountry ? ` · ${item.originCountry}` : ""}
+                                  {item.bpm ? ` · ${item.bpm} BPM` : ""}
+                                </span>
+                              </div>
+                            </div>
+
+                            {item.bestConfidence === "high" ? (
+                              <ConfidenceBadge level="high" />
+                            ) : item.bestConfidence === "doubt" ? (
+                              <ConfidenceBadge level="doubt" />
+                            ) : (
+                              <span className="rounded-sm border border-border bg-bg px-2 py-1 font-mono text-[10px] uppercase tracking-wider text-text-secondary">
+                                {t.dashboard.orphans.unmatchedBadge}
+                              </span>
+                            )}
+                          </div>
+
+                          {item.topRecommendations.length > 0 && (
+                            <div className="mt-3 space-y-2 border-t border-border pt-3">
+                              <div className="flex flex-wrap gap-2">
+                                {item.topRecommendations.map((rec, idx) => (
+                                  <span
+                                    key={rec.playlistId}
+                                    className={cn(
+                                      "inline-flex items-center gap-2 rounded-sm border px-2.5 py-1 text-xs",
+                                      idx === 0 && rec.score >= 85
+                                        ? "border-signal/60 bg-signal/8 text-text-primary"
+                                        : "border-border bg-bg text-text-primary",
+                                    )}
+                                  >
+                                    <span className="font-mono text-[10px] text-text-secondary">
+                                      [{idx + 1}]
+                                    </span>
+                                    <span className="font-serif text-base leading-none">
+                                      {rec.playlistName}
+                                    </span>
+                                    <span className="font-mono text-[11px] tabular-nums text-signal">
+                                      {rec.score}%
+                                    </span>
+                                  </span>
+                                ))}
+                              </div>
+
+                              {top1 && (
+                                <p className="font-mono text-[11px] text-text-secondary">
+                                  {top1.explanation[locale]}
+                                </p>
+                              )}
+                            </div>
+                          )}
+                        </article>
+                      );
+                    })}
                   </div>
 
-                  {orphanVisibleCount < (diagnostics?.orphans.length ?? 0) && (
-                    <div className="flex items-center justify-between pt-2">
-                      <span className="font-mono text-xs tabular-nums text-text-secondary">
-                        {t.dashboard.orphans.showing} {visibleOrphans.length}{" "}
-                        {t.dashboard.orphans.of} {diagnostics?.orphans.length ?? 0}
-                      </span>
-                      <TactileButton
-                        variant="ghost"
-                        size="sm"
-                        onClick={() =>
-                          setOrphanVisibleCount((prev) => prev + ORPHAN_PAGE_SIZE)
-                        }
-                      >
-                        {t.dashboard.orphans.loadMore}
-                      </TactileButton>
-                    </div>
-                  )}
+                  {recommendations &&
+                    recommendations.orphans.items.length < recommendations.orphans.total && (
+                      <div className="flex items-center justify-between pt-2">
+                        <span className="font-mono text-xs tabular-nums text-text-secondary">
+                          {t.dashboard.orphans.showing} {recommendations.orphans.items.length}{" "}
+                          {t.dashboard.orphans.of} {recommendations.orphans.total}
+                        </span>
+                        <TactileButton variant="ghost" size="sm" onClick={handleLoadMoreOrphans}>
+                          {t.dashboard.orphans.loadMore}
+                        </TactileButton>
+                      </div>
+                    )}
                 </>
               )}
             </div>
           )}
 
-          {/* TAB 3: DUPLICATES */}
+          {/* TAB 3: OUTLIERS (INTRUSOS) */}
+          {activeTab === "outliers" && (
+            <div className="space-y-4">
+              <p className="font-mono text-xs text-text-secondary">{t.dashboard.outliers.hint}</p>
+
+              {outliersByPlaylist.length === 0 ? (
+                <p className="rounded-lg border border-border bg-surface px-4 py-8 text-center font-mono text-xs text-text-secondary">
+                  {t.dashboard.outliers.empty}
+                </p>
+              ) : (
+                <div className="space-y-3">
+                  {outliersByPlaylist.map(([playlistId, group]) => (
+                    <div
+                      key={playlistId}
+                      className="overflow-hidden rounded-lg border border-border bg-surface"
+                    >
+                      <div className="flex items-center justify-between border-b border-border bg-bg/60 px-4 py-2.5">
+                        <h3 className="font-serif text-xl">{group.playlistName}</h3>
+                        <ConfidenceBadge level="outlier" />
+                      </div>
+                      <div className="divide-y divide-border">
+                        {group.items.map((item) => (
+                          <div
+                            key={`${playlistId}-${item.spotifyTrackId}`}
+                            className="flex flex-col gap-2 px-4 py-3 sm:flex-row sm:items-center sm:justify-between"
+                          >
+                            <div className="min-w-0 flex-1 space-y-0.5">
+                              <p className="truncate text-sm font-medium">{item.title}</p>
+                              <p className="truncate text-xs text-text-secondary">{item.artists}</p>
+                              <p className="font-mono text-[11px] text-text-secondary">
+                                {item.reason[locale]}
+                              </p>
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="rounded-sm border border-signal/50 bg-bg px-2 py-0.5 font-mono text-[11px] tabular-nums text-signal">
+                                {t.dashboard.outliers.currentFit}: {item.currentScore}%
+                              </span>
+                              {item.suggestedAlternative && (
+                                <span className="rounded-sm border border-border bg-bg px-2 py-0.5 font-mono text-[11px] tabular-nums text-text-primary">
+                                  {t.dashboard.outliers.betterFit}:{" "}
+                                  {item.suggestedAlternative.playlistName} (
+                                  {item.suggestedAlternative.score}%)
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* TAB 4: CLUSTERS */}
+          {activeTab === "clusters" && (
+            <div className="space-y-4">
+              <p className="font-mono text-xs text-text-secondary">{t.dashboard.clusters.hint}</p>
+
+              {(recommendations?.clusters ?? []).length === 0 ? (
+                <p className="rounded-lg border border-border bg-surface px-4 py-8 text-center font-mono text-xs text-text-secondary">
+                  {t.dashboard.clusters.empty}
+                </p>
+              ) : (
+                <div className="space-y-3">
+                  {(recommendations?.clusters ?? []).map((cluster) => {
+                    const expanded = expandedClusters.has(cluster.clusterId);
+                    return (
+                      <article
+                        key={cluster.clusterId}
+                        className="overflow-hidden rounded-lg border border-border bg-surface"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-3 p-4">
+                          <div className="space-y-1">
+                            <h3 className="font-serif text-2xl leading-tight">
+                              {cluster.suggestedName[locale]}
+                            </h3>
+                            <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px] text-text-secondary">
+                              <span className="tabular-nums text-text-primary">
+                                {cluster.tracks.length} {t.dashboard.clusters.tracksUnit}
+                              </span>
+                              {cluster.averageBpm && (
+                                <span className="tabular-nums">
+                                  · {cluster.averageBpm} {t.dashboard.clusters.avgBpm}
+                                </span>
+                              )}
+                              {cluster.topMicroGenres.map((g) => (
+                                <span
+                                  key={g}
+                                  className="rounded-sm border border-border bg-bg px-1.5 py-0.5 text-[10px]"
+                                >
+                                  {g}
+                                </span>
+                              ))}
+                            </div>
+                          </div>
+
+                          <TactileButton
+                            variant="ghost"
+                            size="sm"
+                            onClick={() => toggleClusterExpand(cluster.clusterId)}
+                          >
+                            {expanded ? (
+                              <>
+                                <ChevronUp className="h-3.5 w-3.5" strokeWidth={1.75} />
+                                <span>{t.dashboard.clusters.hideTracks}</span>
+                              </>
+                            ) : (
+                              <>
+                                <ChevronDown className="h-3.5 w-3.5" strokeWidth={1.75} />
+                                <span>{t.dashboard.clusters.showTracks}</span>
+                              </>
+                            )}
+                          </TactileButton>
+                        </div>
+
+                        {expanded && (
+                          <div className="divide-y divide-border border-t border-border bg-bg/50">
+                            {cluster.tracks.map((tr) => (
+                              <div
+                                key={tr.spotifyTrackId}
+                                className="flex items-center justify-between gap-3 px-4 py-2 text-xs"
+                              >
+                                <div className="min-w-0 flex-1">
+                                  <p className="truncate font-medium text-text-primary">
+                                    {tr.title}
+                                  </p>
+                                  <p className="truncate text-text-secondary">{tr.artists}</p>
+                                </div>
+                                <span className="shrink-0 font-mono text-[10px] uppercase tabular-nums text-text-secondary">
+                                  {SCRIPT_ABBR[tr.scriptDetected] ?? tr.scriptDetected}
+                                  {tr.originCountry ? ` · ${tr.originCountry}` : ""}
+                                  {tr.bpm ? ` · ${tr.bpm} BPM` : ""}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </article>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* TAB 5: DUPLICATES */}
           {activeTab === "duplicates" && (
             <div className="space-y-4">
-              <p className="font-mono text-xs text-text-secondary">
-                {t.dashboard.duplicates.hint}
-              </p>
+              <p className="font-mono text-xs text-text-secondary">{t.dashboard.duplicates.hint}</p>
 
               {(diagnostics?.duplicateGroups ?? []).length === 0 ? (
                 <p className="rounded-lg border border-border bg-surface px-4 py-8 text-center font-mono text-xs text-text-secondary">
@@ -836,9 +1338,7 @@ export function DashboardClient({ profile }: { profile: DashboardProfile }) {
                           >
                             <div className="min-w-0 flex-1">
                               <p className="truncate text-sm font-medium">{item.title}</p>
-                              <p className="truncate text-xs text-text-secondary">
-                                {item.artists}
-                              </p>
+                              <p className="truncate text-xs text-text-secondary">{item.artists}</p>
                             </div>
                             <div className="flex items-center gap-2">
                               <span className="inline-flex items-center gap-1 rounded-sm border border-signal/60 bg-bg px-2 py-0.5 font-mono text-[10px] uppercase tracking-wider text-signal">
@@ -859,9 +1359,7 @@ export function DashboardClient({ profile }: { profile: DashboardProfile }) {
                           >
                             <div className="min-w-0 flex-1">
                               <p className="truncate text-sm font-medium">{item.title}</p>
-                              <p className="truncate text-xs text-text-secondary">
-                                {item.artists}
-                              </p>
+                              <p className="truncate text-xs text-text-secondary">{item.artists}</p>
                             </div>
                             <div className="flex items-center gap-2">
                               <span className="rounded-sm border border-border bg-bg px-2 py-0.5 font-mono text-[10px] uppercase tracking-wider text-text-primary">
@@ -886,7 +1384,11 @@ export function DashboardClient({ profile }: { profile: DashboardProfile }) {
       <ImportCsvModal
         open={importOpen}
         onClose={() => setImportOpen(false)}
-        onImported={() => void fetchDiagnostics()}
+        onImported={() => {
+          void fetchDiagnostics();
+          void fetchEnrichStatus();
+          void fetchRecommendations();
+        }}
       />
     </div>
   );

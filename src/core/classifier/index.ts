@@ -1,11 +1,40 @@
-export { FiveSignalAdaptiveClassifier } from "./engine";
+export { clusterUnmatchedOrphans } from "./clusterer";
+export {
+  findExactDuplicates,
+  findOrphans,
+  findSemanticDuplicates,
+  SEMANTIC_DURATION_TOLERANCE_MS,
+} from "./diagnostics";
 export type {
-  AdaptiveClassifier,
-  ClassificationConfidence,
-  OrphanCluster,
-  OutlierDetectionResult,
-  PlaylistAffinityScore,
-  PlaylistProfileVector,
+  DiagnosticRow,
+  ExactDuplicateGroup,
+  SemanticDuplicateGroup,
+} from "./diagnostics";
+export {
+  classifyConfidence,
+  computeVarianceWeightedAcoustics,
+  scoreTrackAgainstPlaylist,
+  scoreTrackForPlaylists,
+} from "./engine";
+export { detectPlaylistOutliers } from "./outliers";
+export { parsePlaylistPriors } from "./playlist-priors";
+export {
+  ACOUSTIC_DIMENSIONS,
+  buildPlaylistProfile,
+  extractAcousticVector,
+  extractDecade,
+  normalizeTempo,
+} from "./profiler";
+export type {
+  AcousticVectorNormalized,
+  ClassifierTrack,
+  LocalizedText,
+  OrphanClusterProposal,
+  PlaylistMoodBias,
+  PlaylistOutlier,
+  PlaylistProfile,
+  PlaylistSemanticPriors,
+  RecommendationConfidence,
   SignalBreakdown,
-  TrackClassificationInput,
+  TrackRecommendation,
 } from "./types";

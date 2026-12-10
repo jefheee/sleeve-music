@@ -64,13 +64,15 @@ export function HomeShell() {
                 <ArrowRight className="h-3.5 w-3.5" strokeWidth={1.75} />
               </Link>
             )}
-            <Link
-              href={BRAND.ROUTES.design}
-              className="hifi-surface-transition hidden min-h-9 items-center gap-1 rounded-md border border-border bg-surface px-2.5 py-1.5 font-mono text-xs text-text-secondary hover:text-text-primary sm:inline-flex"
-            >
-              <span>{t.nav.designSystem}</span>
-              <ArrowUpRight className="h-3.5 w-3.5" strokeWidth={1.75} />
-            </Link>
+            {process.env.NODE_ENV === "development" && (
+              <Link
+                href={BRAND.ROUTES.design}
+                className="hifi-surface-transition hidden min-h-9 items-center gap-1 rounded-md border border-border bg-surface px-2.5 py-1.5 font-mono text-xs text-text-secondary hover:text-text-primary sm:inline-flex"
+              >
+                <span>{t.nav.designSystem}</span>
+                <ArrowUpRight className="h-3.5 w-3.5" strokeWidth={1.75} />
+              </Link>
+            )}
             <LocaleToggle />
             <ThemeToggle />
           </div>
@@ -111,13 +113,15 @@ export function HomeShell() {
               </a>
             )}
 
-            <Link
-              href={BRAND.ROUTES.design}
-              className="hifi-surface-transition inline-flex min-h-12 items-center gap-2 rounded-md border border-border bg-surface px-5 py-2.5 text-sm font-medium text-text-primary hover:border-text-secondary/60 hover:bg-bg sm:text-base"
-            >
-              <span>{t.home.exploreDesign}</span>
-              <ArrowUpRight className="h-4 w-4" strokeWidth={1.75} />
-            </Link>
+            {process.env.NODE_ENV === "development" && (
+              <Link
+                href={BRAND.ROUTES.design}
+                className="hifi-surface-transition inline-flex min-h-12 items-center gap-2 rounded-md border border-border bg-surface px-5 py-2.5 text-sm font-medium text-text-primary hover:border-text-secondary/60 hover:bg-bg sm:text-base"
+              >
+                <span>{t.home.exploreDesign}</span>
+                <ArrowUpRight className="h-4 w-4" strokeWidth={1.75} />
+              </Link>
+            )}
           </div>
 
           {authError && (
@@ -171,12 +175,10 @@ export function HomeShell() {
 
       <footer className="border-t border-border">
         <div className="mx-auto flex max-w-5xl flex-wrap items-center justify-between gap-2 px-4 py-4 font-mono text-[11px] uppercase tracking-wider text-text-secondary sm:px-6">
-          <span>
-            {BRAND.APP_NAME} · {t.common.betaTag}
-          </span>
+          <span>{t.common.betaTag}</span>
           <Link
             href={BRAND.ROUTES.design}
-            className="hover:text-text-primary sm:hidden"
+            className="hover:text-text-primary"
           >
             {t.nav.designSystem}
           </Link>

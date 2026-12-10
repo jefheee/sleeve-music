@@ -1,114 +1,193 @@
 import { SlidingWindowLimiter } from "../async-queue";
+import type { WeightedTag } from "../types";
 
 /** Respects Deezer sliding window <= 40 req / 5s (freyr-js lesson). */
 const deezerLimiter = new SlidingWindowLimiter(40, 5000);
 
-export interface PreviewResolution {
+export interface FastMetadataResolution {
   /** Permanent Deezer numeric track ID ONLY — never persist signed temporary MP3 URLs. */
   deezerTrackId: number | null;
-  /** Stable iTunes preview URL fallback when Deezer lookup fails. */
+  /** Stable iTunes preview URL fallback. */
   itunesPreviewUrl: string | null;
+  /** High-quality genre tags extracted from iTunes primaryGenreName & Deezer album genres. */
+  genreTags: WeightedTag[];
   rateLimited: boolean;
 }
 
 interface DeezerTrackResponse {
   id?: number;
+  album?: { id?: number };
   error?: { code?: number; message?: string };
 }
 
 interface DeezerSearchResponse {
-  data?: { id?: number; duration?: number }[];
+  data?: { id?: number; duration?: number; album?: { id?: number } }[];
   error?: { code?: number; message?: string };
 }
 
-async function resolveDeezerId(
+interface DeezerAlbumResponse {
+  genres?: { data?: { name?: string }[] };
+}
+
+async function fetchDeezerAlbumGenres(
+  albumId: number,
+  albumGenreCache: Map<number, string[]>,
+  fetchImpl: typeof fetch,
+): Promise<string[]> {
+  const cached = albumGenreCache.get(albumId);
+  if (cached) return cached;
+
+  await deezerLimiter.acquire();
+  try {
+    const res = await fetchImpl(`https://api.deezer.com/2.0/album/${albumId}`, {
+      signal: AbortSignal.timeout(2500),
+      cache: "no-store",
+    });
+    if (!res.ok) return [];
+    const data = (await res.json()) as DeezerAlbumResponse;
+    const names = (data.genres?.data ?? [])
+      .map((g) => g.name?.trim().toLowerCase() ?? "")
+      .filter((n) => n.length >= 2 && n !== "all");
+    albumGenreCache.set(albumId, names);
+    return names;
+  } catch {
+    return [];
+  }
+}
+
+async function resolveDeezerTrack(
   input: { isrc: string | null; title: string; artist: string; durationMs: number | null },
   fetchImpl: typeof fetch,
-): Promise<{ id: number | null; rateLimited: boolean }> {
+): Promise<{ id: number | null; albumId: number | null; rateLimited: boolean }> {
   if (input.isrc) {
     await deezerLimiter.acquire();
     try {
       const res = await fetchImpl(
         `https://api.deezer.com/2.0/track/isrc:${encodeURIComponent(input.isrc)}`,
-        { signal: AbortSignal.timeout(4000), cache: "no-store" },
+        { signal: AbortSignal.timeout(2500), cache: "no-store" },
       );
-      if (res.status === 429) return { id: null, rateLimited: true };
+      if (res.status === 429) return { id: null, albumId: null, rateLimited: true };
       if (res.ok) {
         const data = (await res.json()) as DeezerTrackResponse;
-        if (data.error?.code === 4) return { id: null, rateLimited: true };
-        if (typeof data.id === "number" && data.id > 0) return { id: data.id, rateLimited: false };
+        if (data.error?.code === 4) return { id: null, albumId: null, rateLimited: true };
+        if (typeof data.id === "number" && data.id > 0) {
+          return { id: data.id, albumId: data.album?.id ?? null, rateLimited: false };
+        }
       }
     } catch {
-      // fall through to search
+      // fall through
     }
   }
 
-  if (!input.artist.trim() || !input.title.trim()) return { id: null, rateLimited: false };
+  if (!input.artist.trim() || !input.title.trim()) {
+    return { id: null, albumId: null, rateLimited: false };
+  }
   await deezerLimiter.acquire();
   try {
     const q = `artist:"${input.artist}" track:"${input.title}"`;
     const res = await fetchImpl(
       `https://api.deezer.com/2.0/search?q=${encodeURIComponent(q)}&limit=3`,
-      { signal: AbortSignal.timeout(4000), cache: "no-store" },
+      { signal: AbortSignal.timeout(2500), cache: "no-store" },
     );
-    if (res.status === 429) return { id: null, rateLimited: true };
-    if (!res.ok) return { id: null, rateLimited: false };
+    if (res.status === 429) return { id: null, albumId: null, rateLimited: true };
+    if (!res.ok) return { id: null, albumId: null, rateLimited: false };
     const data = (await res.json()) as DeezerSearchResponse;
-    if (data.error?.code === 4) return { id: null, rateLimited: true };
+    if (data.error?.code === 4) return { id: null, albumId: null, rateLimited: true };
     const candidates = data.data ?? [];
-    if (candidates.length === 0) return { id: null, rateLimited: false };
+    if (candidates.length === 0) return { id: null, albumId: null, rateLimited: false };
 
-    if (input.durationMs) {
-      const best = candidates.find(
-        (c) => typeof c.duration === "number" && Math.abs(c.duration * 1000 - input.durationMs!) < 5000,
-      );
-      if (best?.id) return { id: best.id, rateLimited: false };
-    }
-    return { id: candidates[0]?.id ?? null, rateLimited: false };
+    const best = input.durationMs
+      ? (candidates.find(
+          (c) => typeof c.duration === "number" && Math.abs(c.duration * 1000 - input.durationMs!) < 5000,
+        ) ?? candidates[0])
+      : candidates[0];
+
+    return { id: best?.id ?? null, albumId: best?.album?.id ?? null, rateLimited: false };
   } catch {
-    return { id: null, rateLimited: false };
+    return { id: null, albumId: null, rateLimited: false };
   }
 }
 
-async function resolveItunesPreview(
+async function resolveItunesMetadata(
   artist: string,
   title: string,
   fetchImpl: typeof fetch,
-): Promise<string | null> {
-  if (!artist.trim() || !title.trim()) return null;
+): Promise<{ previewUrl: string | null; primaryGenre: string | null }> {
+  if (!artist.trim() || !title.trim()) return { previewUrl: null, primaryGenre: null };
   try {
     const term = encodeURIComponent(`${artist} ${title}`);
     const res = await fetchImpl(
       `https://itunes.apple.com/search?term=${term}&media=music&entity=song&limit=1`,
-      { signal: AbortSignal.timeout(4000), cache: "no-store" },
+      { signal: AbortSignal.timeout(2500), cache: "no-store" },
     );
-    if (!res.ok) return null;
-    const data = (await res.json()) as { results?: { previewUrl?: string }[] };
-    const preview = data.results?.[0]?.previewUrl;
-    return typeof preview === "string" && preview.startsWith("https://") ? preview : null;
+    if (!res.ok) return { previewUrl: null, primaryGenre: null };
+    const data = (await res.json()) as {
+      results?: { previewUrl?: string; primaryGenreName?: string }[];
+    };
+    const hit = data.results?.[0];
+    const previewUrl =
+      typeof hit?.previewUrl === "string" && hit.previewUrl.startsWith("https://")
+        ? hit.previewUrl
+        : null;
+    const primaryGenre = hit?.primaryGenreName?.trim().toLowerCase() || null;
+    return { previewUrl, primaryGenre };
   } catch {
-    return null;
+    return { previewUrl: null, primaryGenre: null };
   }
 }
 
 /**
- * Resolves permanent preview metadata:
- * 1) Deezer numeric track ID (ISRC -> search)
- * 2) iTunes stable preview URL fallback
+ * Fast parallel metadata & preview resolver using zero-key public APIs:
+ * - Deezer (permanent `deezer_track_id` + cached album genres)
+ * - iTunes Search (`primaryGenreName` + stable `itunes_preview_url`)
  */
-export async function resolvePreviewMetadata(
-  input: { isrc: string | null; title: string; artist: string; durationMs: number | null },
+export async function resolveFastPreviewAndGenres(
+  input: {
+    isrc: string | null;
+    title: string;
+    artist: string;
+    durationMs: number | null;
+    skipGenreLookup?: boolean;
+    hasPreviewAlready?: boolean;
+  },
+  albumGenreCache: Map<number, string[]>,
   fetchImpl: typeof fetch = fetch,
-): Promise<PreviewResolution> {
-  const dz = await resolveDeezerId(input, fetchImpl);
-  if (dz.id) {
-    return { deezerTrackId: dz.id, itunesPreviewUrl: null, rateLimited: dz.rateLimited };
+): Promise<FastMetadataResolution> {
+  const genreTags: WeightedTag[] = [];
+  let deezerTrackId: number | null = null;
+  let itunesPreviewUrl: string | null = null;
+  let rateLimited = false;
+
+  // Run Deezer + iTunes in parallel when genre or preview is needed
+  const [dz, itunes] = await Promise.all([
+    input.hasPreviewAlready
+      ? Promise.resolve({ id: null, albumId: null, rateLimited: false })
+      : resolveDeezerTrack(input, fetchImpl),
+    input.skipGenreLookup && input.hasPreviewAlready
+      ? Promise.resolve({ previewUrl: null, primaryGenre: null })
+      : resolveItunesMetadata(input.artist, input.title, fetchImpl),
+  ]);
+
+  deezerTrackId = dz.id;
+  rateLimited = dz.rateLimited;
+  itunesPreviewUrl = itunes.previewUrl;
+
+  if (itunes.primaryGenre && itunes.primaryGenre !== "music") {
+    genreTags.push({ tag: itunes.primaryGenre, weight: 0.9, source: "itunes" });
   }
 
-  const itunesPreviewUrl = await resolveItunesPreview(input.artist, input.title, fetchImpl);
+  // If iTunes didn't provide a genre and Deezer returned an album ID, grab Deezer album genres (cached per album)
+  if (!input.skipGenreLookup && genreTags.length === 0 && dz.albumId) {
+    const dzGenres = await fetchDeezerAlbumGenres(dz.albumId, albumGenreCache, fetchImpl);
+    for (const g of dzGenres) {
+      genreTags.push({ tag: g, weight: 0.85, source: "deezer" });
+    }
+  }
+
   return {
-    deezerTrackId: null,
+    deezerTrackId,
     itunesPreviewUrl,
-    rateLimited: dz.rateLimited,
+    genreTags,
+    rateLimited,
   };
 }

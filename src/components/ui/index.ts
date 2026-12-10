@@ -1,4 +1,5 @@
 export { ConfidenceBadge, type ConfidenceBadgeProps, type ConfidenceLevel } from "./ConfidenceBadge";
+export { FluidProgressBar, type FluidProgressBarProps } from "./FluidProgressBar";
 export { LocaleToggle } from "./LocaleToggle";
 export { PlaylistPill, type PlaylistPillProps } from "./PlaylistPill";
 export { StagingBar, type StagingBarProps } from "./StagingBar";

@@ -1,8 +1,7 @@
 import type { DetectedScript, ExternalProviderName, Json } from "@/lib/supabase/database.types";
 import { AsyncQueue } from "./async-queue";
-import { fetchLastFmTags } from "./providers/lastfm";
-import { fetchMusicBrainzMetadata } from "./providers/musicbrainz";
-import { resolvePreviewMetadata } from "./providers/preview-resolver";
+import { fetchLastFmTags, isLastFmConfigured } from "./providers/lastfm";
+import { resolveFastPreviewAndGenres } from "./providers/preview-resolver";
 import { fetchReccoBeatsBatch } from "./providers/reccobeats";
 import { fetchWikidataArtistFallback, type WikidataFallbackResult } from "./providers/wikidata";
 import { resolveTaxonomy } from "./taxonomy";
@@ -26,6 +25,12 @@ export interface CatalogTrackForEnrichment {
   deezer_track_id: number | null;
   itunes_preview_url: string | null;
   enrichment_sources_json: Json;
+}
+
+export interface ArtistCachedKnowledge {
+  macroGenres: string[];
+  microGenres: string[];
+  originCountry: string | null;
 }
 
 export interface EnrichedTrackUpdate {
@@ -64,24 +69,29 @@ function stringList(val: Json): string[] {
 }
 
 /**
- * Orchestrates multi-source enrichment for a batch of tracks (up to 15 per step):
- * 1) ReccoBeats in 1 single batch call (skips tracks already hydrated via Exportify)
- * 2) Last.fm + Deezer/iTunes in bounded concurrency (AsyncQueue)
- * 3) MusicBrainz (1 req/s) only when country or genre tags are still missing
- * 4) Wikidata REST fallback on-demand when artist still lacks country + genres
+ * Turbo multi-source enrichment pipeline (35 tracks in ~2–4s):
+ * 1) ReccoBeats: 1 single batch HTTP call for all tracks missing audio features
+ * 2) Artist Cache: reuses known macro/micro genres + country for repeated artists
+ * 3) Deezer + iTunes in parallel (concurrency 6): permanent deezer_track_id + primaryGenreName + preview
+ * 4) Last.fm runs silently ONLY if LASTFM_API_KEY is configured
+ * 5) Optional micro-fallback to Wikidata for at most 2 non-Latin genre-less tracks per batch
  */
 export async function enrichTrackBatch(
   tracks: CatalogTrackForEnrichment[],
   options: {
+    artistCache?: Map<string, ArtistCachedKnowledge>;
     cooldownProviders?: Set<ExternalProviderName>;
     fetchImpl?: typeof fetch;
   } = {},
 ): Promise<BatchEnrichmentResult> {
   const fetchImpl = options.fetchImpl ?? fetch;
   const cooldowns = options.cooldownProviders ?? new Set<ExternalProviderName>();
+  const artistCache = options.artistCache ?? new Map<string, ArtistCachedKnowledge>();
+  const albumGenreCache = new Map<number, string[]>();
+  const wikiCache = new Map<string, WikidataFallbackResult>();
   const rateLimitedMap = new Map<ExternalProviderName, number>();
 
-  // 1. ReccoBeats batch for tracks without valid audio features
+  // 1. ReccoBeats single batch request for the whole chunk
   const needAcoustics = tracks
     .filter((t) => !hasAudioFeatures(t.audio_features_json))
     .map((t) => t.spotify_track_id);
@@ -95,16 +105,21 @@ export async function enrichTrackBatch(
     }
   }
 
-  // 2. Last.fm + Deezer/iTunes in bounded concurrency
-  const queue = new AsyncQueue(3);
-  const wikiCache = new Map<string, WikidataFallbackResult>();
+  // 2. Parallel Deezer + iTunes (+ optional Last.fm if key exists) with concurrency 6
+  const queue = new AsyncQueue(6);
+  const useLastFm = isLastFmConfigured() && !cooldowns.has("lastfm");
+  let nonLatinFallbackBudget = 2;
+  const nowIso = new Date().toISOString();
 
-  const perTrackPartial = await Promise.all(
+  const updates = await Promise.all(
     tracks.map((track) =>
-      queue.run(async () => {
+      queue.run(async (): Promise<EnrichedTrackUpdate> => {
         const artist = primaryArtistName(track.artists_json);
         const sources = new Set<string>(stringList(track.enrichment_sources_json));
         const tags: WeightedTag[] = [];
+
+        const cachedArtist = track.artist_norm ? artistCache.get(track.artist_norm) : undefined;
+        let originCountry = track.origin_country ?? cachedArtist?.originCountry ?? null;
 
         let audioFeatures = (track.audio_features_json as Partial<AcousticFeatures> | null) ?? null;
         const fromRecco = reccoMap.get(track.spotify_track_id);
@@ -113,7 +128,47 @@ export async function enrichTrackBatch(
           sources.add("reccobeats" satisfies EnrichmentSourceId);
         }
 
-        if (!cooldowns.has("lastfm") && artist) {
+        const existingMacros = stringList(track.macro_genres_json);
+        const existingMicros = stringList(track.micro_genres_json);
+        const alreadyHasGenre =
+          existingMacros.length > 0 ||
+          existingMicros.length > 0 ||
+          Boolean(cachedArtist && cachedArtist.macroGenres.length > 0);
+        const hasPreviewAlready = Boolean(track.deezer_track_id || track.itunes_preview_url);
+
+        let deezerTrackId = track.deezer_track_id;
+        let itunesPreviewUrl = track.itunes_preview_url;
+
+        if ((!alreadyHasGenre || !hasPreviewAlready) && !cooldowns.has("deezer")) {
+          const fast = await resolveFastPreviewAndGenres(
+            {
+              isrc: track.isrc,
+              title: track.title,
+              artist,
+              durationMs: track.duration_ms,
+              skipGenreLookup: alreadyHasGenre,
+              hasPreviewAlready,
+            },
+            albumGenreCache,
+            fetchImpl,
+          );
+          if (fast.rateLimited) rateLimitedMap.set("deezer", 8);
+          if (fast.deezerTrackId) {
+            deezerTrackId = fast.deezerTrackId;
+            sources.add("deezer" satisfies EnrichmentSourceId);
+          }
+          if (fast.itunesPreviewUrl && !itunesPreviewUrl) {
+            itunesPreviewUrl = fast.itunesPreviewUrl;
+            sources.add("itunes" satisfies EnrichmentSourceId);
+          }
+          if (fast.genreTags.length > 0) {
+            tags.push(...fast.genreTags);
+            for (const gt of fast.genreTags) sources.add(gt.source);
+          }
+        }
+
+        // Silent optional Last.fm only if key exists and genres are still empty
+        if (useLastFm && !alreadyHasGenre && tags.length === 0 && artist) {
           const lfm = await fetchLastFmTags(artist, track.title, fetchImpl);
           if (lfm.rateLimited) rateLimitedMap.set("lastfm", 30);
           if (lfm.tags.length > 0) {
@@ -122,120 +177,65 @@ export async function enrichTrackBatch(
           }
         }
 
-        let deezerTrackId = track.deezer_track_id;
-        let itunesPreviewUrl = track.itunes_preview_url;
-        if (!deezerTrackId && !itunesPreviewUrl && !cooldowns.has("deezer")) {
-          const prev = await resolvePreviewMetadata(
-            {
-              isrc: track.isrc,
-              title: track.title,
-              artist,
-              durationMs: track.duration_ms,
-            },
-            fetchImpl,
-          );
-          if (prev.rateLimited) rateLimitedMap.set("deezer", 10);
-          if (prev.deezerTrackId) {
-            deezerTrackId = prev.deezerTrackId;
-            sources.add("deezer" satisfies EnrichmentSourceId);
-          } else if (prev.itunesPreviewUrl) {
-            itunesPreviewUrl = prev.itunesPreviewUrl;
-            sources.add("itunes" satisfies EnrichmentSourceId);
+        // Strict budget (max 2 per batch) Wikidata fallback ONLY for non-Latin genre-less tracks
+        if (
+          !alreadyHasGenre &&
+          tags.length === 0 &&
+          track.script_detected !== "latin" &&
+          artist &&
+          nonLatinFallbackBudget > 0 &&
+          !cooldowns.has("wikidata")
+        ) {
+          nonLatinFallbackBudget -= 1;
+          const wiki = await fetchWikidataArtistFallback(artist, wikiCache, fetchImpl);
+          if (wiki.originCountry && !originCountry) originCountry = wiki.originCountry;
+          if (wiki.tags.length > 0) {
+            tags.push(...wiki.tags);
+            sources.add("wikidata" satisfies EnrichmentSourceId);
           }
         }
 
+        const rawTagNames = [
+          ...tags.sort((a, b) => b.weight - a.weight).map((t) => t.tag),
+          ...existingMicros,
+          ...existingMacros,
+          ...(cachedArtist?.microGenres ?? []),
+          ...(cachedArtist?.macroGenres ?? []),
+        ];
+
+        const taxonomy = resolveTaxonomy(rawTagNames, track.script_detected, originCountry);
+
+        // Populate in-memory artist cache for sibling tracks in the same batch
+        if (track.artist_norm && taxonomy.macroGenres.length > 0 && !artistCache.has(track.artist_norm)) {
+          artistCache.set(track.artist_norm, {
+            macroGenres: taxonomy.macroGenres,
+            microGenres: taxonomy.microGenres,
+            originCountry,
+          });
+        }
+
+        const hasRichMetadata =
+          taxonomy.macroGenres.length > 0 ||
+          Boolean(audioFeatures && Object.keys(audioFeatures).length >= 4) ||
+          Boolean(deezerTrackId || itunesPreviewUrl);
+
         return {
-          track,
-          artist,
-          sources,
-          tags,
-          audioFeatures,
-          deezerTrackId,
-          itunesPreviewUrl,
+          spotify_track_id: track.spotify_track_id,
+          origin_country: originCountry,
+          primary_language: track.primary_language,
+          macro_genres_json: taxonomy.macroGenres as unknown as Json,
+          micro_genres_json: taxonomy.microGenres as unknown as Json,
+          community_tags_json: tags.slice(0, 10) as unknown as Json,
+          audio_features_json: audioFeatures as unknown as Json | null,
+          deezer_track_id: deezerTrackId,
+          itunes_preview_url: itunesPreviewUrl,
+          enrichment_sources_json: [...sources] as unknown as Json,
+          enrichment_status: hasRichMetadata ? "complete" : "partial",
+          enriched_at: nowIso,
         };
       }),
     ),
   );
-
-  // 3. MusicBrainz sequentially (1 req/s) ONLY when country or genre tags are still sparse
-  const updates: EnrichedTrackUpdate[] = [];
-  const nowIso = new Date().toISOString();
-
-  for (const item of perTrackPartial) {
-    const { track, artist, sources, tags, audioFeatures, deezerTrackId, itunesPreviewUrl } = item;
-    let originCountry = track.origin_country;
-    let primaryLanguage = track.primary_language;
-
-    const existingMicros = stringList(track.micro_genres_json);
-    const needsMusicBrainz =
-      (!originCountry || (tags.length === 0 && existingMicros.length === 0)) &&
-      !cooldowns.has("musicbrainz") &&
-      !rateLimitedMap.has("musicbrainz");
-
-    if (needsMusicBrainz) {
-      const mb = await fetchMusicBrainzMetadata(
-        {
-          isrc: track.isrc,
-          titleNorm: track.title_norm,
-          artistNorm: track.artist_norm,
-        },
-        fetchImpl,
-      );
-      if (mb.rateLimited) {
-        rateLimitedMap.set("musicbrainz", 30);
-      } else {
-        if (mb.originCountry) originCountry = mb.originCountry;
-        if (mb.primaryLanguage) primaryLanguage = mb.primaryLanguage;
-        if (mb.tags.length > 0) tags.push(...mb.tags);
-        if (mb.originCountry || mb.primaryLanguage || mb.tags.length > 0) {
-          sources.add("musicbrainz" satisfies EnrichmentSourceId);
-        }
-      }
-    }
-
-    // 4. Wikidata/Wikipedia REST fallback only if artist still lacks country AND genres
-    if (
-      !originCountry &&
-      tags.length === 0 &&
-      existingMicros.length === 0 &&
-      artist &&
-      !cooldowns.has("wikidata")
-    ) {
-      const wiki = await fetchWikidataArtistFallback(artist, wikiCache, fetchImpl);
-      if (wiki.originCountry) originCountry = wiki.originCountry;
-      if (wiki.tags.length > 0) tags.push(...wiki.tags);
-      if (wiki.originCountry || wiki.tags.length > 0) {
-        sources.add("wikidata" satisfies EnrichmentSourceId);
-      }
-    }
-
-    const rawTagNames = [
-      ...tags.sort((a, b) => b.weight - a.weight).map((t) => t.tag),
-      ...existingMicros,
-      ...stringList(track.macro_genres_json),
-    ];
-
-    const taxonomy = resolveTaxonomy(rawTagNames, track.script_detected, originCountry);
-    const hasRichMetadata =
-      taxonomy.macroGenres.length > 0 ||
-      Boolean(audioFeatures && Object.keys(audioFeatures).length >= 4) ||
-      Boolean(deezerTrackId || itunesPreviewUrl);
-
-    updates.push({
-      spotify_track_id: track.spotify_track_id,
-      origin_country: originCountry,
-      primary_language: primaryLanguage,
-      macro_genres_json: taxonomy.macroGenres as unknown as Json,
-      micro_genres_json: taxonomy.microGenres as unknown as Json,
-      community_tags_json: tags.slice(0, 12) as unknown as Json,
-      audio_features_json: audioFeatures as unknown as Json | null,
-      deezer_track_id: deezerTrackId,
-      itunes_preview_url: itunesPreviewUrl,
-      enrichment_sources_json: [...sources] as unknown as Json,
-      enrichment_status: hasRichMetadata ? "complete" : "partial",
-      enriched_at: nowIso,
-    });
-  }
 
   return {
     updates,

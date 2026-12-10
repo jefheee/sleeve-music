@@ -1,3 +1,4 @@
+import type { DetectedScript } from "@/lib/supabase/database.types";
 import {
   ACOUSTIC_DIMENSIONS,
   extractAcousticVector,
@@ -5,6 +6,7 @@ import {
 } from "./profiler";
 import type {
   ClassifierTrack,
+  LibraryIdfWeights,
   LocalizedText,
   PlaylistProfile,
   RecommendationConfidence,
@@ -24,20 +26,79 @@ interface SignalDetail {
   reasonEn?: string;
 }
 
-/** Signal 1: Script, Language & Origin Country compatibility. */
+/**
+ * Computes normalized IDF (0..1) for every script and country across all monitored playlists:
+ *   idf = log((N + 1) / (df + 1)) / log(N + 1)
+ * Common traits (e.g. LAT in 60/61 playlists, BR in 25/61) drop near zero weight;
+ * rare traits (e.g. CYR in 1/61 playlists) retain high discriminative weight.
+ */
+export function computeLibraryIdf(profiles: PlaylistProfile[]): LibraryIdfWeights {
+  const N = profiles.length;
+  if (N <= 1) {
+    return { scriptIdf: {}, countryIdf: {}, totalPlaylists: N };
+  }
+
+  const scriptDf = new Map<DetectedScript, number>();
+  const countryDf = new Map<string, number>();
+
+  for (const p of profiles) {
+    const scriptsInPlaylist = new Set<DetectedScript>();
+    for (const [s, share] of Object.entries(p.scriptDistribution) as [DetectedScript, number | undefined][]) {
+      if ((share ?? 0) >= 0.25) scriptsInPlaylist.add(s);
+    }
+    for (const s of p.semanticPriors.targetScripts) scriptsInPlaylist.add(s);
+    for (const s of scriptsInPlaylist) {
+      scriptDf.set(s, (scriptDf.get(s) ?? 0) + 1);
+    }
+
+    const countriesInPlaylist = new Set<string>();
+    for (const [c, share] of Object.entries(p.countryDistribution)) {
+      if (share >= 0.2) countriesInPlaylist.add(c.toUpperCase());
+    }
+    for (const c of p.semanticPriors.targetCountries) countriesInPlaylist.add(c.toUpperCase());
+    for (const c of countriesInPlaylist) {
+      countryDf.set(c, (countryDf.get(c) ?? 0) + 1);
+    }
+  }
+
+  const maxLog = Math.log(N + 1);
+  const scriptIdf: Partial<Record<DetectedScript, number>> = {};
+  for (const [s, df] of scriptDf.entries()) {
+    scriptIdf[s] = Number(clamp01(Math.log((N + 1) / (df + 1)) / maxLog).toFixed(4));
+  }
+
+  const countryIdf: Record<string, number> = {};
+  for (const [c, df] of countryDf.entries()) {
+    countryIdf[c] = Number(clamp01(Math.log((N + 1) / (df + 1)) / maxLog).toFixed(4));
+  }
+
+  return { scriptIdf, countryIdf, totalPlaylists: N };
+}
+
+export function trackHasGenreData(track: ClassifierTrack): boolean {
+  return (
+    track.macroGenres.length > 0 ||
+    track.microGenres.length > 0 ||
+    track.communityTags.length > 0
+  );
+}
+
+export function trackHasAudioData(track: ClassifierTrack): boolean {
+  return Boolean(track.audioFeatures && Object.keys(track.audioFeatures).length >= 3);
+}
+
+/** Signal 1: Script, Language & Origin Country weighted by library-wide IDF. */
 function computeCulturalSignal(
   track: ClassifierTrack,
   profile: PlaylistProfile,
+  idf?: LibraryIdfWeights,
 ): SignalDetail {
   const { scriptDistribution, countryDistribution, semanticPriors } = profile;
-  const hasCulturalPrior =
-    semanticPriors.targetScripts.length > 0 ||
-    semanticPriors.targetCountries.length > 0;
 
   const dominantScriptEntry = Object.entries(scriptDistribution).sort(
     (a, b) => (b[1] ?? 0) - (a[1] ?? 0),
   )[0];
-  const dominantScript = dominantScriptEntry?.[0];
+  const dominantScript = dominantScriptEntry?.[0] as DetectedScript | undefined;
   const dominantScriptRatio = dominantScriptEntry?.[1] ?? 0;
 
   const isNonLatinPlaylist =
@@ -52,16 +113,27 @@ function computeCulturalSignal(
     trackCountry && semanticPriors.targetCountries.includes(trackCountry),
   );
 
-  // Strong cultural match
+  // IDF scaling: when IDF is available, common scripts (LAT) & common countries (BR) lose standalone weight
+  const scriptIdfFactor =
+    idf && idf.totalPlaylists > 1
+      ? (idf.scriptIdf[track.scriptDetected] ?? 0.5)
+      : track.scriptDetected === "latin"
+        ? 0.15
+        : 0.9;
+  const countryIdfFactor =
+    trackCountry && idf && idf.totalPlaylists > 1
+      ? (idf.countryIdf[trackCountry] ?? 0.5)
+      : 0.45;
+
   if (isNonLatinPlaylist) {
     if (matchesPriorScript || (scriptShare >= 0.35 && track.scriptDetected !== "latin")) {
       const countryBoost = matchesPriorCountry || countryShare >= 0.15 ? 0.15 : 0;
-      const score = clamp01(0.85 + countryBoost);
+      const weight = Number((0.2 + 0.18 * Math.max(0.5, scriptIdfFactor)).toFixed(3));
       const countryTagPt = trackCountry ? ` · Origem ${trackCountry}` : "";
       const countryTagEn = trackCountry ? ` · Origin ${trackCountry}` : "";
       return {
-        score,
-        weight: 0.34,
+        score: clamp01(0.85 + countryBoost),
+        weight,
         reasonPt: `Script ${track.scriptDetected}${countryTagPt}`,
         reasonEn: `${track.scriptDetected} script${countryTagEn}`,
       };
@@ -70,37 +142,35 @@ function computeCulturalSignal(
     if (matchesPriorCountry || countryShare >= 0.25) {
       return {
         score: 0.78,
-        weight: 0.3,
+        weight: Number((0.18 + 0.14 * countryIdfFactor).toFixed(3)),
         reasonPt: `Origem ${trackCountry}`,
         reasonEn: `Origin ${trackCountry}`,
       };
     }
 
-    // Cultural mismatch against a strongly cultural non-latin playlist (e.g., US pop vs slav)
+    // Cultural mismatch against a strongly cultural non-latin playlist
     return {
       score: 0.04,
       weight: 0.36,
     };
   }
 
-  // Country-specific Latin playlists (e.g., BR / Latin)
+  // Country match on Latin playlists: scale weight strictly by country IDF!
+  // If BR appears in 25 of 61 playlists, countryIdfFactor is small -> never dominates genre!
   if (matchesPriorCountry || countryShare >= 0.55) {
+    const scaledWeight = Number((0.04 + 0.18 * countryIdfFactor).toFixed(3));
     return {
-      score: 0.88,
-      weight: 0.22,
-      reasonPt: `Origem ${trackCountry}`,
-      reasonEn: `Origin ${trackCountry}`,
+      score: 0.78,
+      weight: scaledWeight,
+      reasonPt: countryIdfFactor >= 0.45 ? `Origem ${trackCountry}` : undefined,
+      reasonEn: countryIdfFactor >= 0.45 ? `Origin ${trackCountry}` : undefined,
     };
   }
 
-  if (hasCulturalPrior && trackCountry && !matchesPriorCountry) {
-    return { score: 0.22, weight: 0.22 };
-  }
-
-  // Neutral Latin playlist
+  // Neutral Latin playlist: tiny weight
   return {
-    score: scriptShare >= 0.5 ? 0.62 : 0.45,
-    weight: 0.12,
+    score: 0.5,
+    weight: Number((0.02 + 0.06 * scriptIdfFactor).toFixed(3)),
   };
 }
 
@@ -139,7 +209,6 @@ function computeGenreSignal(
     }
   }
 
-  // Tag overlap (weighted Jaccard-style)
   let tagIntersection = 0;
   let tagUnion = 0;
   let bestTag: string | null = null;
@@ -154,21 +223,15 @@ function computeGenreSignal(
     if (a > 0 && b > 0 && !bestTag) bestTag = key;
   }
 
+  const hasTrackGenres = trackHasGenreData(track);
+  if (!hasTrackGenres) {
+    return { score: 0.35, weight: 0.16 };
+  }
+
   const microScore = clamp01(microSum);
   const macroScore = clamp01(macroSum);
   const tagScore = tagUnion > 0 ? clamp01(tagIntersection / tagUnion) : 0;
-
-  const hasTrackGenres =
-    track.macroGenres.length > 0 ||
-    track.microGenres.length > 0 ||
-    track.communityTags.length > 0;
-
-  if (!hasTrackGenres) {
-    return { score: 0.42, weight: 0.14 };
-  }
-
-  // Micro-genre exact match dominates over broad macro-genre
-  const combined = clamp01(microScore * 0.55 + macroScore * 0.3 + tagScore * 0.25);
+  const combined = clamp01(microScore * 0.55 + macroScore * 0.32 + tagScore * 0.25);
 
   const reasonPt = bestMicro
     ? `Micro-gênero ${bestMicro.name}`
@@ -187,34 +250,59 @@ function computeGenreSignal(
 
   return {
     score: combined,
-    weight: 0.3,
+    weight: 0.36,
     reasonPt,
     reasonEn,
   };
 }
 
-/** Signal 3: Playlist Name & Description Semantic Priors. */
+/**
+ * Signal 3: Playlist Name & Description Semantic Priors.
+ * Guard: if the playlist specifies a genre (e.g. `piseiro`, `boombap`, `funk`),
+ * NEVER award a semantic bonus solely because country matches (`BR`) without genre evidence.
+ */
 function computeSemanticSignal(
   track: ClassifierTrack,
   profile: PlaylistProfile,
 ): SignalDetail {
   const priors = profile.semanticPriors;
+  const hasExplicitGenrePrior =
+    priors.targetMacroGenres.length > 0 || priors.targetMicroGenres.length > 0;
+  const hasTrackGenres = trackHasGenreData(track);
+
   const checks: number[] = [];
 
   if (priors.targetScripts.length > 0) {
     checks.push(priors.targetScripts.includes(track.scriptDetected) ? 1 : 0);
   }
-  if (priors.targetCountries.length > 0 && track.originCountry) {
-    checks.push(priors.targetCountries.includes(track.originCountry.toUpperCase()) ? 1 : 0);
+
+  let genrePriorMatched = false;
+  if (priors.targetMacroGenres.length > 0) {
+    if (hasTrackGenres) {
+      const hit = track.macroGenres.some((m) => priors.targetMacroGenres.includes(m));
+      if (hit) genrePriorMatched = true;
+      checks.push(hit ? 1 : 0.08);
+    } else {
+      // Unknown genre against a genre-specific playlist: neutral-low, never a bonus
+      checks.push(0.25);
+    }
   }
-  if (priors.targetMacroGenres.length > 0 && track.macroGenres.length > 0) {
-    const hit = track.macroGenres.some((m) => priors.targetMacroGenres.includes(m));
-    checks.push(hit ? 1 : 0.1);
-  }
-  if (priors.targetMicroGenres.length > 0 && track.microGenres.length > 0) {
+
+  if (priors.targetMicroGenres.length > 0 && hasTrackGenres) {
     const hit = track.microGenres.some((m) => priors.targetMicroGenres.includes(m));
-    checks.push(hit ? 1 : 0.15);
+    if (hit) genrePriorMatched = true;
+    checks.push(hit ? 1 : 0.12);
   }
+
+  // Only credit country prior if the playlist is NOT genre-gated OR if genre also matched
+  if (
+    priors.targetCountries.length > 0 &&
+    track.originCountry &&
+    (!hasExplicitGenrePrior || genrePriorMatched)
+  ) {
+    checks.push(priors.targetCountries.includes(track.originCountry.toUpperCase()) ? 1 : 0.1);
+  }
+
   if (priors.targetDecades.length > 0) {
     const dec = extractDecade(track.releaseDate);
     if (dec) {
@@ -240,17 +328,16 @@ function computeSemanticSignal(
   }
 
   if (checks.length === 0) {
-    return { score: 0.5, weight: profile.trackCount === 0 ? 0.25 : 0.08 };
+    return { score: 0.48, weight: profile.trackCount === 0 ? 0.2 : 0.06 };
   }
 
   const avg = checks.reduce((a, b) => a + b, 0) / checks.length;
-  // Empty playlists rely heavily on semantic priors
-  const weight = profile.trackCount === 0 ? 0.55 : 0.2;
+  const weight = profile.trackCount === 0 ? 0.5 : 0.22;
   return {
     score: clamp01(avg),
     weight,
-    reasonPt: avg >= 0.7 ? `Intenção "${profile.name}"` : undefined,
-    reasonEn: avg >= 0.7 ? `"${profile.name}" intent` : undefined,
+    reasonPt: avg >= 0.72 ? `Intenção "${profile.name}"` : undefined,
+    reasonEn: avg >= 0.72 ? `"${profile.name}" intent` : undefined,
   };
 }
 
@@ -258,8 +345,8 @@ function computeSemanticSignal(
 function computeCooccurrenceSignal(
   track: ClassifierTrack,
   profile: PlaylistProfile,
-): SignalDetail {
-  if (profile.trackCount === 0) return { score: 0.4, weight: 0.05 };
+): SignalDetail & { artistHits: number } {
+  if (profile.trackCount === 0) return { score: 0.4, weight: 0.05, artistHits: 0 };
 
   const artistHits = track.artistNorm ? (profile.artistCounts[track.artistNorm] ?? 0) : 0;
   const labelKey = track.recordLabel?.trim().toLowerCase() ?? "";
@@ -273,7 +360,8 @@ function computeCooccurrenceSignal(
     const score = clamp01(0.86 + Math.min(0.14, artistHits * 0.04));
     return {
       score,
-      weight: 0.26,
+      weight: 0.28,
+      artistHits,
       reasonPt: `Mesmo artista (${artistHits}x)`,
       reasonEn: `Same artist (${artistHits}x)`,
     };
@@ -283,23 +371,20 @@ function computeCooccurrenceSignal(
     return {
       score: 0.76,
       weight: 0.14,
-      reasonPt: `Mesma gravadora`,
-      reasonEn: `Same record label`,
+      artistHits: 0,
+      reasonPt: "Mesma gravadora",
+      reasonEn: "Same record label",
     };
   }
 
   return {
     score: clamp01(0.32 + decadeShare * 0.38),
-    weight: 0.08,
+    weight: 0.07,
+    artistHits: 0,
   };
 }
 
-/**
- * Signal 5: Variance-Weighted Acoustic Similarity.
- * Dimensions with low standard deviation (tight consistency) get higher weight;
- * dimensions with high variance (e.g., BPM 75..199 in `slav`) automatically drop weight.
- * Returns null score when audio features are absent so weights redistribute cleanly without NaN.
- */
+/** Signal 5: Variance-Weighted Acoustic Similarity. */
 export function computeVarianceWeightedAcoustics(
   track: ClassifierTrack,
   profile: PlaylistProfile,
@@ -316,10 +401,8 @@ export function computeVarianceWeightedAcoustics(
     if (typeof trackVal !== "number" || typeof centerVal !== "number") continue;
 
     const std = Math.max(0.06, profile.variance[dim] ?? 0.2);
-    // Inverse variance weighting: tight dimensions dominate, eclectic dimensions fade
     const dimWeight = 1 / (std + 0.08);
     const diff = Math.abs(trackVal - centerVal);
-    // Tolerance widens gracefully with playlist std dev
     const sim = Math.exp(-Math.pow(diff / Math.max(0.18, std * 1.6), 2));
 
     weightedSimSum += sim * dimWeight;
@@ -344,13 +427,18 @@ export function classifyConfidence(score: number): RecommendationConfidence {
 }
 
 /**
- * Scores a single track against a single playlist profile using the 5-signal adaptive engine.
+ * Scores a single track against a single playlist profile using the 5-signal adaptive engine,
+ * incorporating library-wide IDF and data-coverage confidence caps.
  */
 export function scoreTrackAgainstPlaylist(
   track: ClassifierTrack,
   profile: PlaylistProfile,
+  idf?: LibraryIdfWeights,
 ): TrackRecommendation {
-  const cultural = computeCulturalSignal(track, profile);
+  const hasGenre = trackHasGenreData(track);
+  const hasAudio = trackHasAudioData(track);
+
+  const cultural = computeCulturalSignal(track, profile, idf);
   const genre = computeGenreSignal(track, profile);
   const semantics = computeSemanticSignal(track, profile);
   const cooccurrence = computeCooccurrenceSignal(track, profile);
@@ -386,23 +474,37 @@ export function scoreTrackAgainstPlaylist(
   }
 
   const rawRatio = totalWeight > 0 ? weightedScore / totalWeight : 0;
-  // Boost strong multi-signal consensus gently into 85-99 range while keeping mismatches low
   const consensusBonus =
     cultural.score >= 0.8 && (genre.score >= 0.5 || semantics.score >= 0.75)
       ? 0.08
-      : cooccurrence.score >= 0.85 && genre.score >= 0.45
+      : cooccurrence.score >= 0.85 && (genre.score >= 0.45 || !hasGenre)
         ? 0.07
         : 0;
 
-  const finalScore = Math.round(clamp01(rawRatio + consensusBonus) * 100);
+  let finalScore = Math.round(clamp01(rawRatio + consensusBonus) * 100);
+  let needsEnrichment = false;
+
+  // Data coverage cap: unenriched tracks (no genre AND no audio features)
+  if (!hasGenre && !hasAudio) {
+    if (cooccurrence.artistHits >= 2) {
+      finalScore = Math.min(finalScore, 88);
+    } else {
+      finalScore = Math.min(finalScore, 49);
+      needsEnrichment = true;
+    }
+  }
 
   const topReasons = activeSignals
     .filter((s) => s.detail.reasonPt && s.detail.score >= 0.55)
     .sort((a, b) => b.contribution - a.contribution)
     .slice(0, 3);
 
-  const explanation: LocalizedText =
-    topReasons.length > 0
+  const explanation: LocalizedText = needsEnrichment
+    ? {
+        "pt-BR": "Aguardando análise de gênero e acústica...",
+        "en-US": "Waiting for genre and acoustic analysis...",
+      }
+    : topReasons.length > 0
       ? {
           "pt-BR": topReasons.map((r) => r.detail.reasonPt).join(" · "),
           "en-US": topReasons.map((r) => r.detail.reasonEn).join(" · "),
@@ -425,19 +527,23 @@ export function scoreTrackAgainstPlaylist(
     playlistName: profile.name,
     score: finalScore,
     confidence: classifyConfidence(finalScore),
+    needsEnrichment,
     breakdown,
     explanation,
   };
 }
 
 /**
- * Scores a track against all monitored playlist profiles, sorted descending by affinity score.
+ * Scores a track against all monitored playlist profiles using library-wide IDF,
+ * sorted descending by affinity score.
  */
 export function scoreTrackForPlaylists(
   track: ClassifierTrack,
   profiles: PlaylistProfile[],
+  precomputedIdf?: LibraryIdfWeights,
 ): TrackRecommendation[] {
+  const idf = precomputedIdf ?? computeLibraryIdf(profiles);
   return profiles
-    .map((profile) => scoreTrackAgainstPlaylist(track, profile))
+    .map((profile) => scoreTrackAgainstPlaylist(track, profile, idf))
     .sort((a, b) => b.score - a.score);
 }

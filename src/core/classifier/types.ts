@@ -84,8 +84,15 @@ export interface TrackRecommendation {
   playlistName: string;
   score: number; // 0..100
   confidence: RecommendationConfidence;
+  needsEnrichment: boolean;
   breakdown: SignalBreakdown;
   explanation: LocalizedText;
+}
+
+export interface LibraryIdfWeights {
+  scriptIdf: Partial<Record<DetectedScript, number>>;
+  countryIdf: Record<string, number>;
+  totalPlaylists: number;
 }
 
 export interface PlaylistOutlier {

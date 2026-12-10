@@ -1,15 +1,17 @@
 "use client";
 
-import { motion } from "framer-motion";
+import { AnimatePresence, motion } from "framer-motion";
 import {
   AlertTriangle,
   Archive,
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
   Copy,
   Cpu,
   Disc3,
   Download,
+  Loader2,
   LogOut,
   Pause,
   RefreshCw,
@@ -22,6 +24,7 @@ import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ConfidenceBadge,
+  FluidProgressBar,
   LocaleToggle,
   TactileButton,
   ThemeToggle,
@@ -33,7 +36,12 @@ import type {
   TrackRecommendation,
 } from "@/core/classifier/types";
 import { useLocale } from "@/lib/locale/LocaleProvider";
-import { HIFI_SPRING } from "@/lib/motion";
+import { HIFI_EASE, HIFI_SPRING } from "@/lib/motion";
+import {
+  createEtaState,
+  updateEtaEstimate,
+  type EtaEstimate,
+} from "@/lib/progress/eta";
 import { useActivePresence } from "@/lib/realtime/useActivePresence";
 import { cn } from "@/lib/utils";
 import { ImportCsvModal } from "./ImportCsvModal";
@@ -79,16 +87,16 @@ interface DiagnosticsPayload {
 }
 
 interface EnrichStatusPayload {
-  totalUserTracks: number;
-  completeCount: number;
-  partialCount: number;
-  pendingCount: number;
-  failedCount: number;
-  orphanPendingCount: number;
+  essentialTotal: number;
+  essentialCompleted: number;
+  orphansTotal: number;
+  orphansCompleted: number;
+  libraryTotal: number;
+  libraryCompleted: number;
+  pendingEssential: number;
+  pendingFull: number;
   activeProviders: {
     reccobeats: boolean;
-    lastfm: boolean;
-    musicbrainz: boolean;
     deezer: boolean;
     itunes: boolean;
   };
@@ -106,6 +114,7 @@ interface OrphanRecItem {
   topRecommendations: TrackRecommendation[];
   bestConfidence: "high" | "doubt" | "low";
   bestScore: number;
+  needsEnrichment: boolean;
 }
 
 interface RecommendationsPayload {
@@ -114,6 +123,7 @@ interface RecommendationsPayload {
     highConfidence: number;
     doubt: number;
     unmatched: number;
+    pendingAnalysis: number;
     totalOutliers: number;
     totalClusters: number;
   };
@@ -138,7 +148,6 @@ interface SyncJobState {
 type DashboardTab = "playlists" | "orphans" | "outliers" | "clusters" | "duplicates";
 type ConfidenceFilter = "all" | "high" | "doubt" | "unmatched";
 
-const VU_BARS = 24;
 const ORPHAN_PAGE_SIZE = 40;
 
 const SCRIPT_ABBR: Record<string, string> = {
@@ -176,22 +185,37 @@ export function DashboardClient({ profile }: { profile: DashboardProfile }) {
   const [reauthNeeded, setReauthNeeded] = useState(false);
 
   const [isEnriching, setIsEnriching] = useState(false);
+  const [enrichScope, setEnrichScope] = useState<"essential" | "full">("essential");
   const [isRecomputing, setIsRecomputing] = useState(false);
-  const [enrichNotice, setEnrichNotice] = useState<string | null>(null);
+  const [liveToast, setLiveToast] = useState<string | null>(null);
+
+  const [syncEta, setSyncEta] = useState<EtaEstimate>({ ratePerSec: null, etaSeconds: null });
+  const [enrichEta, setEnrichEta] = useState<EtaEstimate>({ ratePerSec: null, etaSeconds: null });
 
   const pauseSyncRef = useRef(false);
   const pauseEnrichRef = useRef(false);
+  const autoStartedRef = useRef(false);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const showToast = useCallback((message: string) => {
+    setLiveToast(message);
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => setLiveToast(null), 2600);
+  }, []);
 
   const fetchDiagnostics = useCallback(async () => {
     try {
       const res = await fetch("/api/library/diagnostics", { cache: "no-store" });
       if (res.status === 401) {
         router.replace("/");
-        return;
+        return null;
       }
       if (res.ok) {
-        setDiagnostics((await res.json()) as DiagnosticsPayload);
+        const data = (await res.json()) as DiagnosticsPayload;
+        setDiagnostics(data);
+        return data;
       }
+      return null;
     } finally {
       setLoadingDiag(false);
     }
@@ -200,11 +224,12 @@ export function DashboardClient({ profile }: { profile: DashboardProfile }) {
   const fetchSyncStatus = useCallback(async () => {
     try {
       const res = await fetch("/api/sync/status", { cache: "no-store" });
-      if (!res.ok) return;
+      if (!res.ok) return null;
       const data = (await res.json()) as { job: SyncJobState | null };
       if (data.job) setJob(data.job);
+      return data.job;
     } catch {
-      // ignore transient errors
+      return null;
     }
   }, []);
 
@@ -212,65 +237,142 @@ export function DashboardClient({ profile }: { profile: DashboardProfile }) {
     try {
       const res = await fetch("/api/enrich/status", { cache: "no-store" });
       if (res.ok) {
-        setEnrichStatus((await res.json()) as EnrichStatusPayload);
+        const data = (await res.json()) as EnrichStatusPayload;
+        setEnrichStatus(data);
+        return data;
       }
+      return null;
     } catch {
-      // ignore transient errors
+      return null;
     }
   }, []);
 
   const fetchRecommendations = useCallback(
-    async (filter: ConfidenceFilter = confidenceFilter, limit: number = orphanLimit) => {
+    async (
+      filter: ConfidenceFilter = confidenceFilter,
+      limit: number = orphanLimit,
+      mode: "fast" | "full" = "full",
+    ) => {
       try {
         const res = await fetch(
-          `/api/classifier/recommendations?confidence=${filter}&offset=0&limit=${limit}`,
+          `/api/classifier/recommendations?confidence=${filter}&offset=0&limit=${limit}&mode=${mode}`,
           { cache: "no-store" },
         );
         if (res.ok) {
-          setRecommendations((await res.json()) as RecommendationsPayload);
+          const data = (await res.json()) as RecommendationsPayload;
+          setRecommendations(data);
+          return data;
         }
+        return null;
       } catch {
-        // ignore transient errors
+        return null;
       }
     },
     [confidenceFilter, orphanLimit],
   );
 
-  useEffect(() => {
-    let active = true;
-    const loadAll = async () => {
-      await Promise.all([
-        fetchDiagnostics(),
-        fetchSyncStatus(),
-        fetchEnrichStatus(),
-        fetchRecommendations("all", ORPHAN_PAGE_SIZE),
-      ]);
-      if (!active) return;
-    };
-    void loadAll();
-    return () => {
-      active = false;
-    };
-  }, [fetchDiagnostics, fetchSyncStatus, fetchEnrichStatus, fetchRecommendations]);
+  const runEnrichment = useCallback(
+    async (scope: "essential" | "full" = "essential") => {
+      if (isEnriching) return;
+      pauseEnrichRef.current = false;
+      setEnrichScope(scope);
+      setIsEnriching(true);
+      setEnrichEta({ ratePerSec: null, etaSeconds: null });
 
-  // Navigation guard while sync or enrichment is actively running
-  useEffect(() => {
-    if (!isSyncing && !isEnriching) return;
-    const handler = (event: BeforeUnloadEvent) => {
-      event.preventDefault();
-      event.returnValue = t.dashboard.sync.navGuard;
-    };
-    window.addEventListener("beforeunload", handler);
-    return () => window.removeEventListener("beforeunload", handler);
-  }, [isSyncing, isEnriching, t.dashboard.sync.navGuard]);
+      let etaState = createEtaState();
+      let batchesDone = 0;
 
-  const runSync = async () => {
+      try {
+        for (;;) {
+          if (pauseEnrichRef.current) break;
+          const startedAt = performance.now();
+          const res = await fetch("/api/enrich/step", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ scope }),
+          });
+          if (!res.ok) {
+            showToast(t.dashboard.enrich.errorNotice);
+            break;
+          }
+
+          const data = (await res.json()) as {
+            processed: number;
+            remainingPending: number;
+            done: boolean;
+          };
+
+          const durationMs = performance.now() - startedAt;
+          const updatedEta = updateEtaEstimate(
+            etaState,
+            data.processed,
+            durationMs,
+            data.remainingPending,
+          );
+          etaState = updatedEta.next;
+          setEnrichEta(updatedEta.estimate);
+
+          const statusNow = await fetchEnrichStatus();
+          batchesDone += 1;
+
+          // Every 2 batches (~70 tracks), run fast recompute in background & toast
+          if (batchesDone % 2 === 0 && !data.done) {
+            void fetch("/api/classifier/recompute", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ mode: "fast" }),
+            }).then(async (r) => {
+              if (!r.ok) return;
+              await fetchRecommendations(confidenceFilter, orphanLimit, "fast");
+              const doneOrphans = statusNow?.orphansCompleted ?? 0;
+              showToast(
+                `${t.dashboard.pipeline.liveToastPrefix} · ${doneOrphans} ${t.dashboard.pipeline.orphansAnalyzed}`,
+              );
+            });
+          }
+
+          if (data.done || data.processed === 0) break;
+        }
+
+        // Full recompute when Essential or Full pass concludes
+        const fullRes = await fetch("/api/classifier/recompute", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ mode: "full" }),
+        });
+        if (fullRes.ok) {
+          await fetchRecommendations(confidenceFilter, orphanLimit, "full");
+          showToast(t.dashboard.pipeline.liveToastPrefix);
+        }
+      } catch {
+        showToast(t.dashboard.enrich.errorNotice);
+      } finally {
+        setIsEnriching(false);
+      }
+    },
+    [
+      isEnriching,
+      fetchEnrichStatus,
+      fetchRecommendations,
+      confidenceFilter,
+      orphanLimit,
+      showToast,
+      t.dashboard.enrich.errorNotice,
+      t.dashboard.pipeline.liveToastPrefix,
+      t.dashboard.pipeline.orphansAnalyzed,
+    ],
+  );
+
+  const runSync = useCallback(async () => {
     if (isSyncing) return;
     pauseSyncRef.current = false;
     setIsSyncing(true);
     setReauthNeeded(false);
     setSyncNotice(null);
     setCooldownSec(0);
+    setSyncEta({ ratePerSec: null, etaSeconds: null });
+
+    let etaState = createEtaState();
 
     try {
       const startRes = await fetch("/api/sync/start", { method: "POST" });
@@ -311,6 +413,8 @@ export function DashboardClient({ profile }: { profile: DashboardProfile }) {
         queuePosition: 0,
       });
 
+      let playlistsFinished = 0;
+
       const runStepLoop = async (
         payloadBuilder: (offset: number) => Record<string, unknown>,
         initialOffset: number,
@@ -328,6 +432,7 @@ export function DashboardClient({ profile }: { profile: DashboardProfile }) {
             return false;
           }
 
+          const startedAt = performance.now();
           const stepRes = await fetch("/api/sync/step", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -351,6 +456,8 @@ export function DashboardClient({ profile }: { profile: DashboardProfile }) {
             nextOffset?: number;
             processedItems?: number;
             totalItems?: number;
+            batchAddedCount?: number;
+            syncedPlaylistId?: string | null;
           };
 
           if (data.status === "queued") {
@@ -369,17 +476,31 @@ export function DashboardClient({ profile }: { profile: DashboardProfile }) {
             continue;
           }
 
+          const durationMs = performance.now() - startedAt;
+          const processed = data.processedItems ?? 0;
+          const total = data.totalItems ?? plan.totalItems;
+          const updatedEta = updateEtaEstimate(
+            etaState,
+            Math.max(1, data.batchAddedCount ?? 50),
+            durationMs,
+            Math.max(0, total - processed),
+          );
+          etaState = updatedEta.next;
+          setSyncEta(updatedEta.estimate);
+
           setJob((prev) =>
             prev
-              ? {
-                  ...prev,
-                  status: "running",
-                  queuePosition: 0,
-                  processedItems: data.processedItems ?? prev.processedItems,
-                  totalItems: data.totalItems ?? prev.totalItems,
-                }
+              ? { ...prev, status: "running", queuePosition: 0, processedItems: processed, totalItems: total }
               : prev,
           );
+
+          // Live streaming refresh every 4 synced playlists
+          if (data.syncedPlaylistId) {
+            playlistsFinished += 1;
+            if (playlistsFinished % 4 === 0) {
+              void fetchDiagnostics();
+            }
+          }
 
           if (data.stepDone) return true;
           offset = data.nextOffset ?? offset + 50;
@@ -417,56 +538,94 @@ export function DashboardClient({ profile }: { profile: DashboardProfile }) {
       setJob((prev) =>
         prev ? { ...prev, status: "completed", processedItems: prev.totalItems, queuePosition: 0 } : prev,
       );
-      setSyncNotice(t.dashboard.sync.completedNotice);
-      await Promise.all([fetchDiagnostics(), fetchEnrichStatus(), fetchRecommendations()]);
+
+      const [, enrichNow] = await Promise.all([fetchDiagnostics(), fetchEnrichStatus()]);
+      setIsSyncing(false);
+
+      // Automatically chain into Stage 2 (Essential Enrichment) once Stage 1 completes
+      if (enrichNow && enrichNow.pendingEssential > 0) {
+        void runEnrichment("essential");
+      } else {
+        await fetchRecommendations(confidenceFilter, orphanLimit, "full");
+      }
+      return;
     } catch {
       setSyncNotice(t.dashboard.sync.errorNotice);
     } finally {
       setIsSyncing(false);
     }
-  };
+  }, [
+    isSyncing,
+    router,
+    fetchDiagnostics,
+    fetchEnrichStatus,
+    fetchRecommendations,
+    runEnrichment,
+    confidenceFilter,
+    orphanLimit,
+    t.dashboard.sync.errorNotice,
+    t.dashboard.sync.pausedNotice,
+  ]);
 
-  const runEnrichment = async () => {
-    if (isEnriching) return;
-    pauseEnrichRef.current = false;
-    setIsEnriching(true);
-    setEnrichNotice(null);
+  // Initial load + Guided Auto-Start on login
+  useEffect(() => {
+    let active = true;
+    const bootstrap = async () => {
+      const [diag, syncJob, enr] = await Promise.all([
+        fetchDiagnostics(),
+        fetchSyncStatus(),
+        fetchEnrichStatus(),
+        fetchRecommendations("all", ORPHAN_PAGE_SIZE, "full"),
+      ]);
+      if (!active || autoStartedRef.current) return;
+      autoStartedRef.current = true;
 
-    try {
-      for (;;) {
-        if (pauseEnrichRef.current) break;
-        const res = await fetch("/api/enrich/step", { method: "POST" });
-        if (!res.ok) {
-          setEnrichNotice(t.dashboard.enrich.errorNotice);
-          break;
-        }
-        const data = (await res.json()) as {
-          processed: number;
-          remainingPending: number;
-          done: boolean;
-        };
-        await fetchEnrichStatus();
-        if (data.done || data.processed === 0) break;
+      const isEmptyLibrary =
+        diag !== null && diag.summary.likedCount === 0 && diag.summary.playlistCount === 0;
+      const hasPausedSync = syncJob?.status === "paused";
+
+      if (isEmptyLibrary || hasPausedSync) {
+        void runSync();
+      } else if (enr && enr.pendingEssential > 0) {
+        void runEnrichment("essential");
       }
-      await fetchRecommendations();
-    } catch {
-      setEnrichNotice(t.dashboard.enrich.errorNotice);
-    } finally {
-      setIsEnriching(false);
-    }
-  };
+    };
+    void bootstrap();
+    return () => {
+      active = false;
+    };
+  }, [
+    fetchDiagnostics,
+    fetchSyncStatus,
+    fetchEnrichStatus,
+    fetchRecommendations,
+    runSync,
+    runEnrichment,
+  ]);
 
-  const runRecompute = async () => {
+  // Navigation guard while sync or enrichment is active
+  useEffect(() => {
+    if (!isSyncing && !isEnriching) return;
+    const handler = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = t.dashboard.sync.navGuard;
+    };
+    window.addEventListener("beforeunload", handler);
+    return () => window.removeEventListener("beforeunload", handler);
+  }, [isSyncing, isEnriching, t.dashboard.sync.navGuard]);
+
+  const runManualRecompute = async () => {
     if (isRecomputing) return;
     setIsRecomputing(true);
-    setEnrichNotice(null);
     try {
-      const res = await fetch("/api/classifier/recompute", { method: "POST" });
+      const res = await fetch("/api/classifier/recompute", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode: "full" }),
+      });
       if (res.ok) {
-        setEnrichNotice(t.dashboard.enrich.recomputedNotice);
-        await fetchRecommendations(confidenceFilter, orphanLimit);
-      } else {
-        setEnrichNotice(t.dashboard.enrich.errorNotice);
+        await fetchRecommendations(confidenceFilter, orphanLimit, "full");
+        showToast(t.dashboard.pipeline.liveToastPrefix);
       }
     } finally {
       setIsRecomputing(false);
@@ -476,13 +635,13 @@ export function DashboardClient({ profile }: { profile: DashboardProfile }) {
   const handleFilterChange = (next: ConfidenceFilter) => {
     setConfidenceFilter(next);
     setOrphanLimit(ORPHAN_PAGE_SIZE);
-    void fetchRecommendations(next, ORPHAN_PAGE_SIZE);
+    void fetchRecommendations(next, ORPHAN_PAGE_SIZE, "full");
   };
 
   const handleLoadMoreOrphans = () => {
     const nextLimit = orphanLimit + ORPHAN_PAGE_SIZE;
     setOrphanLimit(nextLimit);
-    void fetchRecommendations(confidenceFilter, nextLimit);
+    void fetchRecommendations(confidenceFilter, nextLimit, "full");
   };
 
   const toggleClusterExpand = (clusterId: string) => {
@@ -540,19 +699,6 @@ export function DashboardClient({ profile }: { profile: DashboardProfile }) {
     return [...map.entries()];
   }, [recommendations?.outliers]);
 
-  const progressRatio =
-    job && job.totalItems > 0
-      ? Math.min(1, job.processedItems / job.totalItems)
-      : job?.status === "completed"
-        ? 1
-        : 0;
-  const filledSyncBars = Math.round(progressRatio * VU_BARS);
-
-  const enrichedDone = (enrichStatus?.completeCount ?? 0) + (enrichStatus?.partialCount ?? 0);
-  const enrichTotal = enrichStatus?.totalUserTracks ?? 0;
-  const enrichRatio = enrichTotal > 0 ? Math.min(1, enrichedDone / enrichTotal) : 0;
-  const filledEnrichBars = Math.round(enrichRatio * VU_BARS);
-
   const summary = diagnostics?.summary ?? {
     likedCount: 0,
     orphanCount: 0,
@@ -567,9 +713,18 @@ export function DashboardClient({ profile }: { profile: DashboardProfile }) {
     highConfidence: 0,
     doubt: 0,
     unmatched: 0,
+    pendingAnalysis: 0,
     totalOutliers: 0,
     totalClusters: 0,
   };
+
+  const essentialReady =
+    !isSyncing &&
+    !isEnriching &&
+    (summary.likedCount > 0 || summary.playlistCount > 0) &&
+    (enrichStatus?.pendingEssential ?? 0) === 0;
+
+  const currentStage: 1 | 2 | 3 = isSyncing ? 1 : isEnriching ? 2 : essentialReady ? 3 : 1;
 
   return (
     <div className="flex min-h-screen flex-col bg-bg text-text-primary">
@@ -626,7 +781,7 @@ export function DashboardClient({ profile }: { profile: DashboardProfile }) {
         </div>
       </header>
 
-      <main className="mx-auto flex w-full max-w-6xl flex-1 flex-col gap-6 px-4 py-6 pb-20 sm:px-6 sm:py-8">
+      <main className="mx-auto flex w-full max-w-6xl flex-1 flex-col gap-6 px-4 py-6 pb-24 sm:px-6 sm:py-8">
         {reauthNeeded && (
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-signal bg-surface px-4 py-3">
             <div className="flex items-center gap-2.5 text-sm text-text-primary">
@@ -642,195 +797,188 @@ export function DashboardClient({ profile }: { profile: DashboardProfile }) {
           </div>
         )}
 
-        {/* Sync + Enrichment Engine Grid */}
-        <div className="grid gap-4 lg:grid-cols-2">
-          {/* Progressive Sync Block */}
-          <section className="hifi-surface-transition flex flex-col justify-between rounded-lg border border-border bg-surface p-4 sm:p-5">
-            <div className="flex flex-wrap items-start justify-between gap-3">
+        {/* Unified 3-Stage Guided Pipeline Panel */}
+        <section className="hifi-surface-transition rounded-lg border border-border bg-surface p-4 sm:p-5">
+          {essentialReady ? (
+            /* Stage 3: Compact Ready Status Header */
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
               <div className="space-y-1">
-                <p className="font-mono text-[10px] uppercase tracking-widest text-signal">
-                  {t.dashboard.sync.eyebrow}
+                <div className="flex items-center gap-2 font-mono text-[11px] uppercase tracking-widest text-emerald-700 dark:text-emerald-400">
+                  <CheckCircle2 className="h-3.5 w-3.5" strokeWidth={2} />
+                  <span>{t.dashboard.pipeline.step3Title}</span>
+                </div>
+                <p className="font-serif text-2xl leading-tight sm:text-3xl">
+                  {counts.totalOrphans.toLocaleString(locale)}{" "}
+                  {t.dashboard.pipeline.orphansAnalyzed} ·{" "}
+                  <span className="text-signal">{counts.highConfidence}</span>{" "}
+                  {t.dashboard.pipeline.inHighConfidence} ·{" "}
+                  {totalDuplicates} {t.dashboard.pipeline.duplicatesFound}
                 </p>
-                <h1 className="font-serif text-3xl leading-none tracking-tight">
-                  {t.dashboard.sync.title}
-                </h1>
-              </div>
-
-              {isSyncing ? (
-                <TactileButton
-                  variant="danger"
-                  size="sm"
-                  onClick={() => {
-                    pauseSyncRef.current = true;
-                  }}
-                >
-                  <Pause className="h-3.5 w-3.5" strokeWidth={1.75} />
-                  <span>{t.dashboard.sync.pauseBtn}</span>
-                </TactileButton>
-              ) : (
-                <TactileButton variant="signal" size="sm" onClick={runSync}>
-                  <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.75} />
-                  <span>
-                    {job?.status === "paused"
-                      ? t.dashboard.sync.resumeBtn
-                      : t.dashboard.sync.startBtn}
-                  </span>
-                </TactileButton>
-              )}
-            </div>
-
-            <div className="mt-4 space-y-2">
-              <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] tabular-nums text-text-secondary">
-                <span className="truncate">
-                  {job?.status === "queued"
-                    ? `${t.dashboard.sync.queuedPrefix} #${job.queuePosition}`
-                    : cooldownSec > 0
-                      ? `${t.dashboard.sync.rateLimitedPrefix} ${cooldownSec}${t.dashboard.sync.secondsShort}`
-                      : isSyncing
-                        ? t.dashboard.sync.syncingLabel
-                        : syncNotice || t.dashboard.sync.emptyHint}
-                </span>
-                {job && job.totalItems > 0 && (
-                  <span className="shrink-0 text-text-primary">
-                    {job.processedItems.toLocaleString()} / {job.totalItems.toLocaleString()}
-                  </span>
-                )}
-              </div>
-
-              <div className="flex items-center gap-[3px] rounded-md border border-border bg-bg p-1.5">
-                {Array.from({ length: VU_BARS }).map((_, idx) => (
-                  <span
-                    key={idx}
-                    className={cn(
-                      "h-3 flex-1 rounded-[1px] transition-colors duration-200",
-                      idx < filledSyncBars
-                        ? idx >= VU_BARS - 3
-                          ? "bg-signal"
-                          : "bg-text-primary"
-                        : "bg-border",
-                    )}
-                  />
-                ))}
-              </div>
-
-              {skippedCacheCount !== null && skippedCacheCount > 0 && (
-                <p className="font-mono text-[10px] tabular-nums text-text-secondary">
-                  {skippedCacheCount} {t.dashboard.sync.skippedCache}
-                </p>
-              )}
-            </div>
-          </section>
-
-          {/* Smart Enrichment & Classifier Block */}
-          <section className="hifi-surface-transition flex flex-col justify-between rounded-lg border border-border bg-surface p-4 sm:p-5">
-            <div className="flex flex-wrap items-start justify-between gap-3">
-              <div className="space-y-1">
-                <p className="font-mono text-[10px] uppercase tracking-widest text-text-secondary">
-                  {t.dashboard.enrich.eyebrow}
-                </p>
-                <h2 className="font-serif text-3xl leading-none tracking-tight">
-                  {t.dashboard.enrich.title}
-                </h2>
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
-                {isEnriching ? (
+                {(enrichStatus?.pendingFull ?? 0) > 0 && (
                   <TactileButton
-                    variant="danger"
+                    variant="ghost"
                     size="sm"
-                    onClick={() => {
-                      pauseEnrichRef.current = true;
-                    }}
+                    onClick={() => void runEnrichment("full")}
+                    title={`${enrichStatus?.pendingFull} ${t.dashboard.pipeline.deepenHint}`}
                   >
-                    <Pause className="h-3.5 w-3.5" strokeWidth={1.75} />
-                    <span>{t.dashboard.enrich.pauseBtn}</span>
-                  </TactileButton>
-                ) : (
-                  <TactileButton
-                    variant="primary"
-                    size="sm"
-                    onClick={runEnrichment}
-                    disabled={(enrichStatus?.pendingCount ?? 0) + (enrichStatus?.failedCount ?? 0) === 0}
-                  >
-                    <Sparkles className="h-3.5 w-3.5" strokeWidth={1.75} />
-                    <span>{t.dashboard.enrich.startBtn}</span>
+                    <Sparkles className="h-3.5 w-3.5 text-signal" strokeWidth={1.75} />
+                    <span>{t.dashboard.pipeline.deepenBtn}</span>
                   </TactileButton>
                 )}
 
                 <TactileButton
                   variant="ghost"
                   size="sm"
-                  onClick={runRecompute}
+                  onClick={runManualRecompute}
                   disabled={isRecomputing}
                 >
                   <Cpu className="h-3.5 w-3.5" strokeWidth={1.75} />
                   <span>
                     {isRecomputing
-                      ? t.dashboard.enrich.recomputingBtn
-                      : t.dashboard.enrich.recomputeBtn}
+                      ? t.dashboard.pipeline.recomputingBtn
+                      : t.dashboard.pipeline.recomputeBtn}
                   </span>
+                </TactileButton>
+
+                <TactileButton variant="primary" size="sm" onClick={() => void runSync()}>
+                  <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  <span>{t.dashboard.pipeline.resyncBtn}</span>
                 </TactileButton>
               </div>
             </div>
+          ) : (
+            /* Stages 1 & 2: Active Guided Pipeline with FluidProgressBar + EMA ETA */
+            <div className="space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="space-y-1">
+                  <p className="font-mono text-[10px] uppercase tracking-widest text-signal">
+                    {t.dashboard.pipeline.eyebrow}
+                  </p>
+                  <div className="flex flex-wrap items-center gap-2 font-mono text-xs">
+                    {[
+                      { num: 1, label: t.dashboard.pipeline.step1Title },
+                      { num: 2, label: t.dashboard.pipeline.step2Title },
+                      { num: 3, label: t.dashboard.pipeline.step3Title },
+                    ].map((s) => (
+                      <span
+                        key={s.num}
+                        className={cn(
+                          "rounded-sm border px-2 py-0.5 transition-colors",
+                          currentStage === s.num
+                            ? "border-signal bg-signal text-signal-contrast font-medium"
+                            : currentStage > s.num
+                              ? "border-border bg-bg text-text-primary"
+                              : "border-border/60 text-text-secondary",
+                        )}
+                      >
+                        {s.label}
+                      </span>
+                    ))}
+                  </div>
+                </div>
 
-            <div className="mt-4 space-y-2">
-              <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] tabular-nums text-text-secondary">
-                <span className="truncate">
-                  {enrichNotice
-                    ? enrichNotice
-                    : enrichTotal > 0 && enrichedDone >= enrichTotal
-                      ? t.dashboard.enrich.allEnriched
-                      : `${enrichedDone.toLocaleString()} / ${enrichTotal.toLocaleString()} ${t.dashboard.enrich.progressSuffix}`}
-                </span>
-                {(enrichStatus?.orphanPendingCount ?? 0) > 0 && (
-                  <span className="shrink-0 text-signal">
-                    {enrichStatus?.orphanPendingCount} {t.dashboard.enrich.pendingOrphans}
+                <div className="flex items-center gap-2">
+                  {isSyncing ? (
+                    <TactileButton
+                      variant="danger"
+                      size="sm"
+                      onClick={() => {
+                        pauseSyncRef.current = true;
+                      }}
+                    >
+                      <Pause className="h-3.5 w-3.5" strokeWidth={1.75} />
+                      <span>{t.dashboard.pipeline.pauseBtn}</span>
+                    </TactileButton>
+                  ) : isEnriching ? (
+                    <TactileButton
+                      variant="danger"
+                      size="sm"
+                      onClick={() => {
+                        pauseEnrichRef.current = true;
+                      }}
+                    >
+                      <Pause className="h-3.5 w-3.5" strokeWidth={1.75} />
+                      <span>{t.dashboard.pipeline.pauseBtn}</span>
+                    </TactileButton>
+                  ) : (
+                    <TactileButton variant="signal" size="sm" onClick={() => void runSync()}>
+                      <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.75} />
+                      <span>
+                        {job?.status === "paused"
+                          ? t.dashboard.pipeline.resumeBtn
+                          : t.dashboard.pipeline.resyncBtn}
+                      </span>
+                    </TactileButton>
+                  )}
+                </div>
+              </div>
+
+              {isSyncing || (!isEnriching && currentStage === 1) ? (
+                <FluidProgressBar
+                  current={job?.processedItems ?? 0}
+                  total={job?.totalItems ?? 0}
+                  unitLabel={t.dashboard.sync.tracksUnit}
+                  isActive={isSyncing}
+                  ratePerSec={syncEta.ratePerSec}
+                  etaSeconds={syncEta.etaSeconds}
+                  statusText={
+                    job?.status === "queued"
+                      ? `${t.dashboard.sync.queuedPrefix} #${job.queuePosition}`
+                      : cooldownSec > 0
+                        ? `${t.dashboard.sync.rateLimitedPrefix} ${cooldownSec}${t.dashboard.sync.secondsShort}`
+                        : isSyncing
+                          ? t.dashboard.sync.syncingLabel
+                          : syncNotice
+                  }
+                />
+              ) : (
+                <FluidProgressBar
+                  current={
+                    enrichScope === "essential"
+                      ? (enrichStatus?.essentialCompleted ?? 0)
+                      : (enrichStatus?.libraryCompleted ?? 0)
+                  }
+                  total={
+                    enrichScope === "essential"
+                      ? (enrichStatus?.essentialTotal ?? 0)
+                      : (enrichStatus?.libraryTotal ?? 0)
+                  }
+                  unitLabel={t.dashboard.sync.tracksUnit}
+                  isActive={isEnriching}
+                  ratePerSec={enrichEta.ratePerSec}
+                  etaSeconds={enrichEta.etaSeconds}
+                  statusText={
+                    enrichScope === "essential"
+                      ? t.dashboard.enrich.analyzingEssential
+                      : t.dashboard.enrich.analyzingFull
+                  }
+                />
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[10px] uppercase tracking-wider text-text-secondary">
+                <div className="flex items-center gap-1.5">
+                  <span>{t.dashboard.pipeline.providersLabel}:</span>
+                  {(["reccobeats", "deezer", "itunes"] as const).map((prov) => (
+                    <span
+                      key={prov}
+                      className="rounded-sm border border-border bg-bg px-1.5 py-0.5 text-text-primary"
+                    >
+                      {prov}
+                    </span>
+                  ))}
+                </div>
+                {skippedCacheCount !== null && skippedCacheCount > 0 && (
+                  <span className="tabular-nums">
+                    {skippedCacheCount} {t.dashboard.sync.skippedCache}
                   </span>
                 )}
               </div>
-
-              <div className="flex items-center gap-[3px] rounded-md border border-border bg-bg p-1.5">
-                {Array.from({ length: VU_BARS }).map((_, idx) => (
-                  <span
-                    key={idx}
-                    className={cn(
-                      "h-3 flex-1 rounded-[1px] transition-colors duration-200",
-                      idx < filledEnrichBars
-                        ? idx >= VU_BARS - 3
-                          ? "bg-signal"
-                          : "bg-text-primary"
-                        : "bg-border",
-                    )}
-                  />
-                ))}
-              </div>
-
-              {enrichStatus && (
-                <div className="flex flex-wrap items-center gap-1.5 pt-0.5 font-mono text-[10px] uppercase tracking-wider">
-                  <span className="text-text-secondary">{t.dashboard.enrich.providersLabel}:</span>
-                  {(["reccobeats", "musicbrainz", "deezer", "itunes", "lastfm"] as const).map(
-                    (prov) => {
-                      const active = enrichStatus.activeProviders[prov];
-                      return (
-                        <span
-                          key={prov}
-                          className={cn(
-                            "rounded-sm border px-1.5 py-0.5",
-                            active
-                              ? "border-border bg-bg text-text-primary"
-                              : "border-border/50 bg-transparent text-text-secondary/50 line-through",
-                          )}
-                        >
-                          {prov}
-                        </span>
-                      );
-                    },
-                  )}
-                </div>
-              )}
             </div>
-          </section>
-        </div>
+          )}
+        </section>
 
         {/* 4 Editorial X-Ray Cards */}
         <section className="grid grid-cols-2 gap-3 lg:grid-cols-4">
@@ -839,7 +987,7 @@ export function DashboardClient({ profile }: { profile: DashboardProfile }) {
               {t.dashboard.cards.likedLabel}
             </p>
             <p className="mt-2 font-mono text-3xl font-medium tabular-nums">
-              {loadingDiag ? "—" : summary.likedCount.toLocaleString()}
+              {loadingDiag ? "—" : summary.likedCount.toLocaleString(locale)}
             </p>
           </div>
 
@@ -848,7 +996,7 @@ export function DashboardClient({ profile }: { profile: DashboardProfile }) {
               {t.dashboard.cards.orphansLabel}
             </p>
             <p className="mt-2 font-mono text-3xl font-medium tabular-nums text-signal">
-              {loadingDiag ? "—" : summary.orphanCount.toLocaleString()}
+              {loadingDiag ? "—" : summary.orphanCount.toLocaleString(locale)}
             </p>
           </div>
 
@@ -857,7 +1005,7 @@ export function DashboardClient({ profile }: { profile: DashboardProfile }) {
               {t.dashboard.cards.duplicatesLabel}
             </p>
             <p className="mt-2 font-mono text-3xl font-medium tabular-nums">
-              {loadingDiag ? "—" : totalDuplicates.toLocaleString()}
+              {loadingDiag ? "—" : totalDuplicates.toLocaleString(locale)}
             </p>
             {!loadingDiag && (
               <p className="mt-1 font-mono text-[11px] tabular-nums text-text-secondary">
@@ -1020,7 +1168,7 @@ export function DashboardClient({ profile }: { profile: DashboardProfile }) {
             </div>
           )}
 
-          {/* TAB 2: ORPHANS WITH 5-SIGNAL RECOMMENDATIONS */}
+          {/* TAB 2: ORPHANS WITH HONEST ENRICHMENT STATE */}
           {activeTab === "orphans" && (
             <div className="space-y-4">
               <p className="font-mono text-xs text-text-secondary">{t.dashboard.orphans.hint}</p>
@@ -1060,8 +1208,10 @@ export function DashboardClient({ profile }: { profile: DashboardProfile }) {
                     {(recommendations?.orphans.items ?? []).map((item) => {
                       const top1 = item.topRecommendations[0];
                       return (
-                        <article
+                        <motion.article
                           key={item.spotifyTrackId}
+                          layout
+                          transition={{ duration: 0.2, ease: HIFI_EASE }}
                           className="hifi-surface-transition rounded-lg border border-border bg-surface p-4"
                         >
                           <div className="flex flex-wrap items-start justify-between gap-3">
@@ -1093,7 +1243,14 @@ export function DashboardClient({ profile }: { profile: DashboardProfile }) {
                               </div>
                             </div>
 
-                            {item.bestConfidence === "high" ? (
+                            {item.needsEnrichment ? (
+                              <span className="inline-flex items-center gap-1.5 rounded-sm border border-border bg-bg px-2.5 py-1 font-mono text-[10px] uppercase tracking-wider text-text-secondary">
+                                {isEnriching && (
+                                  <Loader2 className="h-3 w-3 animate-spin text-signal" />
+                                )}
+                                <span>{t.dashboard.orphans.waitingEnrichment}</span>
+                              </span>
+                            ) : item.bestConfidence === "high" ? (
                               <ConfidenceBadge level="high" />
                             ) : item.bestConfidence === "doubt" ? (
                               <ConfidenceBadge level="doubt" />
@@ -1104,7 +1261,7 @@ export function DashboardClient({ profile }: { profile: DashboardProfile }) {
                             )}
                           </div>
 
-                          {item.topRecommendations.length > 0 && (
+                          {!item.needsEnrichment && item.topRecommendations.length > 0 && (
                             <div className="mt-3 space-y-2 border-t border-border pt-3">
                               <div className="flex flex-wrap gap-2">
                                 {item.topRecommendations.map((rec, idx) => (
@@ -1137,7 +1294,7 @@ export function DashboardClient({ profile }: { profile: DashboardProfile }) {
                               )}
                             </div>
                           )}
-                        </article>
+                        </motion.article>
                       );
                     })}
                   </div>
@@ -1159,7 +1316,7 @@ export function DashboardClient({ profile }: { profile: DashboardProfile }) {
             </div>
           )}
 
-          {/* TAB 3: OUTLIERS (INTRUSOS) */}
+          {/* TAB 3: OUTLIERS */}
           {activeTab === "outliers" && (
             <div className="space-y-4">
               <p className="font-mono text-xs text-text-secondary">{t.dashboard.outliers.hint}</p>
@@ -1380,6 +1537,23 @@ export function DashboardClient({ profile }: { profile: DashboardProfile }) {
           )}
         </section>
       </main>
+
+      {/* Discreet 2.5s Live Update Pill */}
+      <AnimatePresence>
+        {liveToast && (
+          <motion.div
+            initial={{ opacity: 0, y: 12 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: 8 }}
+            transition={{ duration: 0.2, ease: HIFI_EASE }}
+            role="status"
+            aria-live="polite"
+            className="fixed right-4 bottom-4 z-40 rounded-md border border-border bg-text-primary px-3.5 py-2 font-mono text-xs text-bg shadow-lg"
+          >
+            {liveToast}
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       <ImportCsvModal
         open={importOpen}

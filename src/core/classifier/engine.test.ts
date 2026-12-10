@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { scoreTrackAgainstPlaylist } from "./engine";
+import {
+  computeLibraryIdf,
+  scoreTrackAgainstPlaylist,
+  scoreTrackForPlaylists,
+} from "./engine";
+import { detectPlaylistOutliers } from "./outliers";
 import { buildPlaylistProfile } from "./profiler";
 import type { ClassifierTrack } from "./types";
 
@@ -113,5 +118,121 @@ describe("5-Signal Adaptive Classifier Engine (slav.csv scenario)", () => {
     expect(Number.isNaN(rec.score)).toBe(false);
     expect(rec.breakdown.acoustics).toBeNull();
     expect(rec.score).toBeGreaterThanOrEqual(85);
+  });
+});
+
+describe("Phase 2.5 Regressions (IDF + Data Coverage Cap + Outlier Guard)", () => {
+  const brTrack = (id: string, artist: string, macro: ClassifierTrack["macroGenres"], micro: string[]) =>
+    makeTrack({
+      spotifyTrackId: id,
+      artistNorm: artist,
+      scriptDetected: "latin",
+      originCountry: "BR",
+      primaryLanguage: "pt",
+      macroGenres: macro,
+      microGenres: micro,
+      communityTags: micro.map((m) => ({ tag: m, weight: 0.85 })),
+    });
+
+  const profiles = [
+    buildPlaylistProfile({ id: "p-piseiro", name: "piseiro" }, [brTrack("p1", "joao gomes", ["sertanejo"], ["piseiro"])]),
+    buildPlaylistProfile({ id: "p-forro", name: "forró" }, [brTrack("f1", "calcinha preta", ["sertanejo"], ["forró"])]),
+    buildPlaylistProfile({ id: "p-sertanejo", name: "sertanejo" }, [brTrack("s1", "henrique e juliano", ["sertanejo"], ["sertanejo universitário"])]),
+    buildPlaylistProfile({ id: "p-boombap", name: "boombap" }, [
+      makeTrack({ spotifyTrackId: "b1", artistNorm: "nas", scriptDetected: "latin", originCountry: "US", macroGenres: ["hip-hop"], microGenres: ["boom bap"], communityTags: [{ tag: "boom bap", weight: 0.95 }] }),
+      makeTrack({ spotifyTrackId: "b2", artistNorm: "wu-tang clan", scriptDetected: "latin", originCountry: "US", macroGenres: ["hip-hop"], microGenres: ["boom bap"], communityTags: [{ tag: "boom bap", weight: 0.95 }] }),
+      makeTrack({ spotifyTrackId: "b3", artistNorm: "a tribe called quest", scriptDetected: "latin", originCountry: "US", macroGenres: ["hip-hop"], microGenres: ["boom bap"], communityTags: [{ tag: "boom bap", weight: 0.9 }] }),
+      makeTrack({ spotifyTrackId: "b4", artistNorm: "gang starr", scriptDetected: "latin", originCountry: "US", macroGenres: ["hip-hop"], microGenres: ["boom bap"], communityTags: [{ tag: "boom bap", weight: 0.9 }] }),
+      makeTrack({ spotifyTrackId: "b5", artistNorm: "j dilla", scriptDetected: "latin", originCountry: "US", macroGenres: ["hip-hop"], microGenres: ["boom bap"], communityTags: [{ tag: "boom bap", weight: 0.9 }] }),
+      makeTrack({ spotifyTrackId: "b6", artistNorm: "mobb deep", scriptDetected: "latin", originCountry: "US", macroGenres: ["hip-hop"], microGenres: ["boom bap"], communityTags: [{ tag: "boom bap", weight: 0.9 }] }),
+    ]),
+    buildPlaylistProfile({ id: "p-funk", name: "funk" }, [brTrack("fk1", "mc hariel", ["funk-br"], ["funk paulista"])]),
+    buildPlaylistProfile({ id: "p-reggae", name: "reggae br" }, [brTrack("rg1", "natiruts", ["latin"], ["reggae"])]),
+    buildPlaylistProfile({ id: "p-acustico", name: "acústico" }, [brTrack("ac1", "ana vitoria", ["folk-country"], ["acoustic"])]),
+    buildPlaylistProfile({ id: "p-churras", name: "churras" }, [brTrack("ch1", "turma do pagode", ["pagode-samba"], ["pagode"])]),
+    buildPlaylistProfile({ id: "p-mpb", name: "mpb" }, [brTrack("mp1", "djavan", ["mpb"], ["mpb"])]),
+    buildPlaylistProfile({ id: "p-slav", name: "slav" }, [
+      makeTrack({ spotifyTrackId: "sl1", artistNorm: "molchat doma", scriptDetected: "cyrillic", originCountry: "BY" }),
+      makeTrack({ spotifyTrackId: "sl2", artistNorm: "kino", scriptDetected: "cyrillic", originCountry: "RU" }),
+    ]),
+  ];
+
+  const idf = computeLibraryIdf(profiles);
+
+  it("caps unenriched Brazilian track (L7NNON) at <= 49% with needsEnrichment=true instead of 87% piseiro", () => {
+    const unenrichedL7 = makeTrack({
+      spotifyTrackId: "l7-jupiter",
+      title: "Júpiter",
+      artists: "L7NNON",
+      titleNorm: "jupiter",
+      artistNorm: "l7nnon",
+      scriptDetected: "latin",
+      originCountry: "BR",
+      primaryLanguage: null,
+      macroGenres: [],
+      microGenres: [],
+      communityTags: [],
+      audioFeatures: null,
+    });
+
+    const recs = scoreTrackForPlaylists(unenrichedL7, profiles, idf);
+    const piseiroRec = recs.find((r) => r.playlistId === "p-piseiro")!;
+    expect(piseiroRec.needsEnrichment).toBe(true);
+    expect(piseiroRec.score).toBeLessThanOrEqual(49);
+    expect(piseiroRec.confidence).toBe("low");
+  });
+
+  it("keeps high IDF weight for Cyrillic in 'slav' (1 of 10 playlists) while suppressing common LAT/BR", () => {
+    expect(idf.scriptIdf.cyrillic!).toBeGreaterThan(idf.scriptIdf.latin! * 3);
+
+    const slavCandidate = makeTrack({
+      spotifyTrackId: "slav-new",
+      artistNorm: "peremotka",
+      scriptDetected: "cyrillic",
+      originCountry: "RU",
+    });
+    const recs = scoreTrackForPlaylists(slavCandidate, profiles, idf);
+    expect(recs[0].playlistId).toBe("p-slav");
+    expect(recs[0].score).toBeGreaterThanOrEqual(85);
+  });
+
+  it("never flags unenriched MF DOOM as an outlier inside 'boombap', and scores high once enriched", () => {
+    const boombapProfile = profiles.find((p) => p.playlistId === "p-boombap")!;
+    const unenrichedMfDoom = makeTrack({
+      spotifyTrackId: "mf-doom-raw",
+      title: "Rapp Snitch Knishes",
+      artists: "MF DOOM",
+      titleNorm: "rapp snitch knishes",
+      artistNorm: "mf doom",
+      scriptDetected: "latin",
+      originCountry: "US",
+      macroGenres: [],
+      microGenres: [],
+      communityTags: [],
+      audioFeatures: null,
+    });
+
+    const boombapTracks = [
+      makeTrack({ spotifyTrackId: "b1", artistNorm: "nas", scriptDetected: "latin", originCountry: "US", macroGenres: ["hip-hop"], microGenres: ["boom bap"] }),
+      makeTrack({ spotifyTrackId: "b2", artistNorm: "wu-tang clan", scriptDetected: "latin", originCountry: "US", macroGenres: ["hip-hop"], microGenres: ["boom bap"] }),
+      makeTrack({ spotifyTrackId: "b3", artistNorm: "a tribe called quest", scriptDetected: "latin", originCountry: "US", macroGenres: ["hip-hop"], microGenres: ["boom bap"] }),
+      makeTrack({ spotifyTrackId: "b4", artistNorm: "gang starr", scriptDetected: "latin", originCountry: "US", macroGenres: ["hip-hop"], microGenres: ["boom bap"] }),
+      makeTrack({ spotifyTrackId: "b5", artistNorm: "j dilla", scriptDetected: "latin", originCountry: "US", macroGenres: ["hip-hop"], microGenres: ["boom bap"] }),
+      makeTrack({ spotifyTrackId: "b6", artistNorm: "mobb deep", scriptDetected: "latin", originCountry: "US", macroGenres: ["hip-hop"], microGenres: ["boom bap"] }),
+      unenrichedMfDoom,
+    ];
+
+    const outliers = detectPlaylistOutliers(boombapProfile, boombapTracks, profiles, idf);
+    expect(outliers.some((o) => o.spotifyTrackId === "mf-doom-raw")).toBe(false);
+
+    const enrichedMfDoom: ClassifierTrack = {
+      ...unenrichedMfDoom,
+      macroGenres: ["hip-hop"],
+      microGenres: ["boom bap"],
+      communityTags: [{ tag: "boom bap", weight: 0.95 }],
+    };
+    const rec = scoreTrackAgainstPlaylist(enrichedMfDoom, boombapProfile, idf);
+    expect(rec.score).toBeGreaterThanOrEqual(75);
+    expect(rec.needsEnrichment).toBe(false);
   });
 });

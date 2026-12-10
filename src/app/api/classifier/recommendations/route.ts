@@ -10,16 +10,20 @@ export async function GET(request: NextRequest) {
 
   const params = request.nextUrl.searchParams;
   const confidenceFilter = params.get("confidence") ?? "all";
+  const mode: "fast" | "full" = params.get("mode") === "fast" ? "fast" : "full";
   const offset = Math.max(0, Number(params.get("offset") ?? "0") || 0);
   const limit = Math.min(100, Math.max(1, Number(params.get("limit") ?? "40") || 40));
 
   try {
-    const result = await computeUserClassification(auth.session.uid, false);
+    const result = await computeUserClassification(auth.session.uid, {
+      persistProfiles: false,
+      mode,
+    });
 
     const filteredOrphans = result.orphanRecommendations.filter((item) => {
-      if (confidenceFilter === "high") return item.bestConfidence === "high";
-      if (confidenceFilter === "doubt") return item.bestConfidence === "doubt";
-      if (confidenceFilter === "unmatched") return item.bestConfidence === "low";
+      if (confidenceFilter === "high") return !item.needsEnrichment && item.bestConfidence === "high";
+      if (confidenceFilter === "doubt") return !item.needsEnrichment && item.bestConfidence === "doubt";
+      if (confidenceFilter === "unmatched") return !item.needsEnrichment && item.bestConfidence === "low";
       return true;
     });
 

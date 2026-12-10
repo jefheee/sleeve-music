@@ -1,11 +1,12 @@
 import { NextResponse } from "next/server";
 import { findOrphans } from "@/core/classifier/diagnostics";
-import { isLastFmConfigured } from "@/core/enrichment/providers/lastfm";
 import { requireSession } from "@/lib/api/guards";
 import { loadLibrary } from "@/lib/library/load";
 import { createSupabaseServiceRoleClient } from "@/lib/supabase/server";
 
 export const maxDuration = 60;
+
+const ESSENTIAL_SAMPLE_PER_PLAYLIST = 20;
 
 export async function GET() {
   const auth = await requireSession();
@@ -28,44 +29,61 @@ export async function GET() {
       findOrphans(liked, playlistRows, monitored).map((o) => o.trackId),
     );
 
+    const essentialIds = new Set<string>(orphanIds);
+    const perPlaylistCount = new Map<string, number>();
+    for (const row of playlistRows) {
+      if (!row.playlistId || !monitored.has(row.playlistId)) continue;
+      const count = perPlaylistCount.get(row.playlistId) ?? 0;
+      if (count < ESSENTIAL_SAMPLE_PER_PLAYLIST) {
+        essentialIds.add(row.trackId);
+        perPlaylistCount.set(row.playlistId, count + 1);
+      }
+    }
+
     const uniqueIds = [...new Set(rows.map((r) => r.trackId))];
-    let completeCount = 0;
-    let partialCount = 0;
-    let pendingCount = 0;
-    let failedCount = 0;
-    let orphanPendingCount = 0;
+    let libraryCompleted = 0;
+    let essentialCompleted = 0;
+    let orphansCompleted = 0;
 
-    for (let i = 0; i < uniqueIds.length; i += 250) {
-      const slice = uniqueIds.slice(i, i + 250);
-      const { data } = await db
-        .from("tracks_catalog")
-        .select("spotify_track_id, enrichment_status")
-        .in("spotify_track_id", slice);
+    // Parallel chunks (4 at a time) for sub-second status queries on 13,000+ track libraries
+    const slices: string[][] = [];
+    for (let i = 0; i < uniqueIds.length; i += 300) {
+      slices.push(uniqueIds.slice(i, i + 300));
+    }
 
-      for (const row of data ?? []) {
-        if (row.enrichment_status === "complete") completeCount += 1;
-        else if (row.enrichment_status === "partial") partialCount += 1;
-        else if (row.enrichment_status === "failed") {
-          failedCount += 1;
-          if (orphanIds.has(row.spotify_track_id)) orphanPendingCount += 1;
-        } else {
-          pendingCount += 1;
-          if (orphanIds.has(row.spotify_track_id)) orphanPendingCount += 1;
+    for (let i = 0; i < slices.length; i += 4) {
+      const group = slices.slice(i, i + 4);
+      const results = await Promise.all(
+        group.map((slice) =>
+          db
+            .from("tracks_catalog")
+            .select("spotify_track_id, enrichment_status")
+            .in("spotify_track_id", slice),
+        ),
+      );
+      for (const res of results) {
+        for (const row of res.data ?? []) {
+          const isDone =
+            row.enrichment_status === "complete" || row.enrichment_status === "partial";
+          if (!isDone) continue;
+          libraryCompleted += 1;
+          if (essentialIds.has(row.spotify_track_id)) essentialCompleted += 1;
+          if (orphanIds.has(row.spotify_track_id)) orphansCompleted += 1;
         }
       }
     }
 
     return NextResponse.json({
-      totalUserTracks: uniqueIds.length,
-      completeCount,
-      partialCount,
-      pendingCount,
-      failedCount,
-      orphanPendingCount,
+      essentialTotal: essentialIds.size,
+      essentialCompleted,
+      orphansTotal: orphanIds.size,
+      orphansCompleted,
+      libraryTotal: uniqueIds.length,
+      libraryCompleted,
+      pendingEssential: Math.max(0, essentialIds.size - essentialCompleted),
+      pendingFull: Math.max(0, uniqueIds.length - libraryCompleted),
       activeProviders: {
         reccobeats: true,
-        lastfm: isLastFmConfigured(),
-        musicbrainz: true,
         deezer: true,
         itunes: true,
       },

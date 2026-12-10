@@ -94,7 +94,6 @@ export async function POST(request: NextRequest) {
       rawCount = page.rawCount;
       total = page.total;
     } catch (error) {
-      // Playlists Spotify refuses to expose (403/404) are skipped, not fatal.
       if (body.kind === "playlist" && error instanceof SpotifyApiError && (error.status === 403 || error.status === 404)) {
         skippedPlaylist = true;
       } else {
@@ -102,48 +101,63 @@ export async function POST(request: NextRequest) {
       }
     }
 
-    if (!skippedPlaylist && entries.length > 0) {
-      const seeds = new Map(entries.map((e) => [e.track.id, buildCatalogSeed(e.track)]));
-      for (const part of chunk([...seeds.values()], 200)) {
-        const { error } = await db.from("tracks_catalog").upsert(part, { onConflict: "spotify_track_id" });
-        if (error) throw new Error("catalog_upsert_failed");
-      }
-
-      if (body.kind === "liked") {
-        const ids = entries.map((e) => e.track.id);
-        await db.from("user_library_items").delete().eq("user_id", uid).eq("source_type", "liked").in("spotify_track_id", ids);
-        const { error } = await db.from("user_library_items").insert(
-          entries.map((e) => ({
-            user_id: uid,
-            source_type: "liked" as const,
-            playlist_id: null,
-            spotify_track_id: e.track.id,
-            added_by: null,
-            added_at: e.addedAt,
-            position: e.position,
-          })),
-        );
-        if (error) throw new Error("items_insert_failed");
-      } else {
+    if (!skippedPlaylist) {
+      // Idempotent playlist replacement: wipe stale playlist rows once at offset 0
+      if (body.kind === "playlist" && body.offset === 0) {
+        await db.from("user_library_items").delete().eq("user_id", uid).eq("playlist_id", body.playlistId);
+      } else if (body.kind === "playlist" && rawCount > 0) {
         await db
           .from("user_library_items")
           .delete()
           .eq("user_id", uid)
           .eq("playlist_id", body.playlistId)
           .gte("position", body.offset)
-          .lt("position", body.offset + Math.max(rawCount, 1));
-        const { error } = await db.from("user_library_items").insert(
-          entries.map((e) => ({
-            user_id: uid,
-            source_type: "playlist" as const,
-            playlist_id: body.playlistId,
-            spotify_track_id: e.track.id,
-            added_by: e.addedBy,
-            added_at: e.addedAt,
-            position: e.position,
-          })),
-        );
-        if (error) throw new Error("items_insert_failed");
+          .lt("position", body.offset + rawCount);
+      }
+
+      if (entries.length > 0) {
+        // Insert new tracks into global catalog without overwriting already-enriched rows
+        const seeds = new Map(entries.map((e) => [e.track.id, buildCatalogSeed(e.track)]));
+        for (const part of chunk([...seeds.values()], 200)) {
+          const { error } = await db
+            .from("tracks_catalog")
+            .upsert(part, { onConflict: "spotify_track_id", ignoreDuplicates: true });
+          if (error) throw new Error("catalog_upsert_failed");
+        }
+
+        if (body.kind === "liked") {
+          // Deduplicate within page in case Spotify pagination shifts mid-sync
+          const uniqueLiked = new Map(entries.map((e) => [e.track.id, e]));
+          const ids = [...uniqueLiked.keys()];
+          await db.from("user_library_items").delete().eq("user_id", uid).eq("source_type", "liked").in("spotify_track_id", ids);
+          const { error } = await db.from("user_library_items").insert(
+            [...uniqueLiked.values()].map((e) => ({
+              user_id: uid,
+              source_type: "liked" as const,
+              playlist_id: null,
+              spotify_track_id: e.track.id,
+              added_by: null,
+              added_at: e.addedAt,
+              position: e.position,
+            })),
+          );
+          if (error) throw new Error("items_insert_failed");
+        } else {
+          // Guard against duplicate (track_id, position) within the same chunk
+          const uniquePos = new Map(entries.map((e) => [`${e.track.id}:${e.position}`, e]));
+          const { error } = await db.from("user_library_items").insert(
+            [...uniquePos.values()].map((e) => ({
+              user_id: uid,
+              source_type: "playlist" as const,
+              playlist_id: body.playlistId,
+              spotify_track_id: e.track.id,
+              added_by: e.addedBy,
+              added_at: e.addedAt,
+              position: e.position,
+            })),
+          );
+          if (error) throw new Error("items_insert_failed");
+        }
       }
     }
 
@@ -191,6 +205,9 @@ export async function POST(request: NextRequest) {
       nextOffset,
       processedItems: processed,
       totalItems: job.total_items,
+      batchAddedCount: entries.length,
+      syncedPlaylistId: body.kind === "playlist" && stepDone ? body.playlistId : null,
+      syncedPlaylistTrackCount: body.kind === "playlist" && stepDone ? total : null,
     });
   } catch (error) {
     if (isReauthError(error)) {

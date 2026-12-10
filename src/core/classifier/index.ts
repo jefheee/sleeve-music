@@ -12,9 +12,12 @@ export type {
 } from "./diagnostics";
 export {
   classifyConfidence,
+  computeLibraryIdf,
   computeVarianceWeightedAcoustics,
   scoreTrackAgainstPlaylist,
   scoreTrackForPlaylists,
+  trackHasAudioData,
+  trackHasGenreData,
 } from "./engine";
 export { detectPlaylistOutliers } from "./outliers";
 export { parsePlaylistPriors } from "./playlist-priors";
@@ -28,6 +31,7 @@ export {
 export type {
   AcousticVectorNormalized,
   ClassifierTrack,
+  LibraryIdfWeights,
   LocalizedText,
   OrphanClusterProposal,
   PlaylistMoodBias,

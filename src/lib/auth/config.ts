@@ -52,5 +52,5 @@ export const SPOTIFY_SCOPES = [
   "ugc-image-upload",
   "user-top-read",
   "user-follow-read",
-  "user-recently-played",
+  "user-read-recently-played",
 ].join(" ");

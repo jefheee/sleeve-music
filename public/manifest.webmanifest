@@ -1,0 +1,19 @@
+{
+  "name": "Sleeve — Spotify Library Organizer",
+  "short_name": "Sleeve",
+  "description": "Organizador inteligente de biblioteca e playlists do Spotify com foco em UX, precisão cultural e fluidez Hi-Fi.",
+  "start_url": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#F4F3EF",
+  "theme_color": "#F4F3EF",
+  "categories": ["music", "utilities", "productivity"],
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

@@ -235,4 +235,27 @@ describe("Phase 2.5 Regressions (IDF + Data Coverage Cap + Outlier Guard)", () =
     expect(rec.score).toBeGreaterThanOrEqual(75);
     expect(rec.needsEnrichment).toBe(false);
   });
+
+  it("strictly sorts recommendations descending by rounded integer score ([0] >= [1] >= [2])", () => {
+    const candidate = makeTrack({
+      spotifyTrackId: "sort-check",
+      title: "Sede de Vencer",
+      artists: "MC Hariel",
+      titleNorm: "sede de vencer",
+      artistNorm: "mc hariel",
+      scriptDetected: "latin",
+      originCountry: "BR",
+      primaryLanguage: "pt",
+      macroGenres: ["funk-br"],
+      microGenres: ["funk paulista"],
+      communityTags: [{ tag: "funk paulista", weight: 0.9 }],
+    });
+
+    const recs = scoreTrackForPlaylists(candidate, profiles, idf);
+    expect(recs.length).toBeGreaterThanOrEqual(3);
+    for (let i = 1; i < recs.length; i += 1) {
+      expect(recs[i - 1].score).toBeGreaterThanOrEqual(recs[i].score);
+    }
+    expect(recs[0].playlistId).toBe("p-funk");
+  });
 });

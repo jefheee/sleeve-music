@@ -14,6 +14,10 @@ export const MICRO_TO_MACRO_TAXONOMY: Record<string, MacroGenre> = {
   "funk ostentacao": "funk-br",
   "funk ostentação": "funk-br",
   "funk melody": "funk-br",
+  "funk 2000": "funk-br",
+  "funk 2k": "funk-br",
+  "funk antigo": "funk-br",
+  "funk das antigas": "funk-br",
   "funk conscient": "funk-br",
   "funk consciente": "funk-br",
   "funk 150 bpm": "funk-br",
@@ -39,6 +43,8 @@ export const MICRO_TO_MACRO_TAXONOMY: Record<string, MacroGenre> = {
   "pagode romantico": "pagode-samba",
   "pagode romântico": "pagode-samba",
   "pagode baiano": "pagode-samba",
+  "pagodao": "pagode-samba",
+  "pagodão": "pagode-samba",
   "samba": "pagode-samba",
   "samba de raiz": "pagode-samba",
   "samba rock": "pagode-samba",
@@ -67,6 +73,7 @@ export const MICRO_TO_MACRO_TAXONOMY: Record<string, MacroGenre> = {
   "trap brasileiro": "hip-hop",
   "rap nacional": "hip-hop",
   "rap brasileiro": "hip-hop",
+  "boombap": "hip-hop",
   "boombap br": "hip-hop",
   "rock nacional": "rock",
   "rock brasileiro": "rock",
@@ -353,6 +360,7 @@ export function resolveTaxonomy(
   rawTags: string[],
   script?: DetectedScript,
   country?: string | null,
+  artistName?: string | null,
 ): TaxonomyResolution {
   const normalizedTags: Record<string, number> = {};
   const macroScores = new Map<MacroGenre, number>();
@@ -389,6 +397,17 @@ export function resolveTaxonomy(
   }
   if (script === "cjk" && upperCountry === "KR" && macroScores.size === 0) {
     macroScores.set("k-pop", 0.6);
+  }
+  // Lightweight BR Funk heuristic for `MC ...` artists when no conflicting genre exists
+  if (
+    artistName &&
+    /^mc\s+/i.test(artistName.trim()) &&
+    (script === undefined || script === "latin") &&
+    (!upperCountry || upperCountry === "BR") &&
+    macroScores.size === 0
+  ) {
+    macroScores.set("funk-br", 0.55);
+    microScores.set("funk carioca", 0.5);
   }
 
   const macroGenres = [...macroScores.entries()]

@@ -9,7 +9,12 @@ export type Json =
 export type LocaleCode = "pt-BR" | "en-US";
 export type ThemePreference = "light" | "dark" | "system";
 export type DetectedScript = "latin" | "cyrillic" | "cjk" | "arabic" | "mixed";
-export type EnrichmentStatus = "pending" | "partial" | "complete" | "failed";
+export type EnrichmentStatus =
+  | "pending"
+  | "processing"
+  | "partial"
+  | "complete"
+  | "failed";
 export type LibrarySourceType = "liked" | "playlist";
 export type MutationBatchStatus =
   | "staged"
@@ -456,6 +461,10 @@ export interface Database {
     };
     Views: Record<string, never>;
     Functions: {
+      sleeve_claim_enrich_batch: {
+        Args: { p_track_ids: string[]; p_limit?: number };
+        Returns: { spotify_track_id: string }[];
+      };
       sleeve_claim_sync_slot: {
         Args: { p_job_id: string };
         Returns: Json;

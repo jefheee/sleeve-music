@@ -22,4 +22,7 @@ export const SPOTIFY_SCOPES = [
   "playlist-modify-public",
   "playlist-modify-private",
   "ugc-image-upload",
+  "user-top-read",
+  "user-follow-read",
+  "user-recently-played",
 ].join(" ");

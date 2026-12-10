@@ -6,19 +6,36 @@ function stripLatinDiacritics(input: string): string {
   return input.normalize("NFD").replace(/(\p{Script=Latin})\p{M}+/gu, "$1").normalize("NFC");
 }
 
+const DISTINCT_RECORDING_MARKER =
+  /\b(?:ao vivo|live|remix|ac[uú]stico|acoustic|sped up|slowed|pt\.?\s*(?:1|2|i|ii)|part\s*(?:1|2|i|ii)|interlude|intro|outro)\b/iu;
+
 const BRACKET_EDITION =
-  /\s*[([][^)\]]*\b(?:remaster(?:ed)?|deluxe|radio edit|single version|album version|mono|stereo|bonus track|expanded|anniversary|feat\.?|ft\.?|featuring)\b[^)\]]*[)\]]/giu;
+  /\s*[([]([^)\]]*)[)\]]/giu;
+const EDITION_KEYWORDS =
+  /\b(?:remaster(?:ed)?|deluxe(?:\s+edition)?|radio edit|single version|album version|mono|stereo|bonus track|expanded|anniversary|explicit|feat\.?|ft\.?|featuring)\b/iu;
 const DASH_EDITION =
-  /\s+-\s+[^-]*\b(?:remaster(?:ed)?|deluxe|radio edit|single version|album version|mono version|stereo version|bonus track)\b.*$/iu;
+  /\s+-\s+([^-]*)$/iu;
 const TRAILING_FEAT = /\s+(?:feat\.?|ft\.?|featuring)\s+.*$/iu;
 
-/** Removes edition/feature suffixes so versions of the same song match semantically. */
+/**
+ * Removes mastering/edition metadata (Remastered, Radio Edit, Deluxe, Explicit, feat.)
+ * while STRICTLY preserving distinct recording markers (Ao Vivo, Live, Remix, Acústico, Sped Up, Pt. 1/2, Intro/Outro).
+ */
 export function stripEditionSuffixes(title: string): string {
   let out = title;
   let prev: string;
   do {
     prev = out;
-    out = out.replace(BRACKET_EDITION, "").replace(DASH_EDITION, "").replace(TRAILING_FEAT, "");
+    out = out
+      .replace(BRACKET_EDITION, (match, inner: string) => {
+        if (DISTINCT_RECORDING_MARKER.test(inner)) return match;
+        return EDITION_KEYWORDS.test(inner) ? "" : match;
+      })
+      .replace(DASH_EDITION, (match, tail: string) => {
+        if (DISTINCT_RECORDING_MARKER.test(tail)) return match;
+        return EDITION_KEYWORDS.test(tail) ? "" : match;
+      })
+      .replace(TRAILING_FEAT, "");
   } while (out !== prev);
   return out.trim();
 }

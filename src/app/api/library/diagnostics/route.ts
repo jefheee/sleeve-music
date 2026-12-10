@@ -40,7 +40,14 @@ export async function GET() {
       playlistId: string;
       playlistName: string;
       exact: { trackId: string; title: string; artists: string; count: number }[];
-      similar: { titleNorm: string; trackIds: string[]; title: string; artists: string; count: number }[];
+      similar: {
+        titleNorm: string;
+        trackIds: string[];
+        title: string;
+        matchedTitles: string[];
+        artists: string;
+        count: number;
+      }[];
     }[] = [];
     const duplicateCountByPlaylist: Record<string, number> = {};
     let exactTotal = 0;
@@ -62,6 +69,7 @@ export async function GET() {
           titleNorm: g.titleNorm,
           trackIds: g.trackIds,
           title: label(g.trackIds[0]).title,
+          matchedTitles: g.trackIds.slice(1).map((id) => label(id).title),
           artists: label(g.trackIds[0]).artists,
           count: g.positions.length,
         })),

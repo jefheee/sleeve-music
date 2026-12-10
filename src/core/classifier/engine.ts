@@ -535,7 +535,7 @@ export function scoreTrackAgainstPlaylist(
 
 /**
  * Scores a track against all monitored playlist profiles using library-wide IDF,
- * sorted descending by affinity score.
+ * sorted strictly by rounded integer `score` descending with deterministic tie-breakers.
  */
 export function scoreTrackForPlaylists(
   track: ClassifierTrack,
@@ -543,7 +543,15 @@ export function scoreTrackForPlaylists(
   precomputedIdf?: LibraryIdfWeights,
 ): TrackRecommendation[] {
   const idf = precomputedIdf ?? computeLibraryIdf(profiles);
+  const profileById = new Map(profiles.map((p) => [p.playlistId, p]));
+
   return profiles
     .map((profile) => scoreTrackAgainstPlaylist(track, profile, idf))
-    .sort((a, b) => b.score - a.score);
+    .sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score;
+      const hitsA = track.artistNorm ? (profileById.get(a.playlistId)?.artistCounts[track.artistNorm] ?? 0) : 0;
+      const hitsB = track.artistNorm ? (profileById.get(b.playlistId)?.artistCounts[track.artistNorm] ?? 0) : 0;
+      if (hitsB !== hitsA) return hitsB - hitsA;
+      return a.playlistName.localeCompare(b.playlistName);
+    });
 }

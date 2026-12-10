@@ -17,7 +17,7 @@ export function ThemeToggle({ className }: { className?: string }) {
       aria-label={t.nav.switchTheme}
       title={t.nav.switchTheme}
       className={cn(
-        "hifi-surface-transition inline-flex min-h-9 cursor-pointer items-center gap-2 rounded-md border border-border bg-surface px-2.5 py-1.5 font-mono text-xs text-text-primary",
+        "hifi-surface-transition inline-flex min-h-9 cursor-pointer items-center justify-center gap-1.5 rounded-md border border-border bg-surface px-2 py-1.5 font-mono text-xs text-text-primary sm:px-2.5",
         "hover:border-text-secondary/60 active:translate-y-[1px]",
         "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-signal",
         className,
@@ -28,7 +28,7 @@ export function ThemeToggle({ className }: { className?: string }) {
       ) : (
         <Sun className="h-3.5 w-3.5 text-text-primary" strokeWidth={1.75} />
       )}
-      <span className="uppercase tracking-wider">
+      <span className="hidden uppercase tracking-wider sm:inline">
         {isDark ? t.nav.themeDark : t.nav.themeLight}
       </span>
     </button>

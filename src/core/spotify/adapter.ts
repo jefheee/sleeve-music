@@ -16,6 +16,9 @@ export const SPOTIFY_ENDPOINTS = {
   me: `${API}/me`,
   mePlaylists: `${API}/me/playlists`,
   meTracks: `${API}/me/tracks`,
+  meTopArtists: `${API}/me/top/artists`,
+  meFollowingArtists: `${API}/me/following?type=artist`,
+  meRecentlyPlayed: `${API}/me/player/recently-played`,
   playlistItems: (id: string) => `${API}/playlists/${encodeURIComponent(id)}/items`,
 } as const;
 
@@ -250,6 +253,48 @@ export class SpotifyClient {
 
   async getPlaylistItemsPage(playlistId: string, offset: number, limit = 100): Promise<SpotifyPage<LibraryEntry>> {
     return this.page(`${SPOTIFY_ENDPOINTS.playlistItems(playlistId)}?offset=${offset}&limit=${limit}`, offset, limit);
+  }
+
+  /** Resilient fetch for Top Artists (medium_term); silently returns [] on 403. */
+  async getTopArtists(limit = 50): Promise<{ id: string; name: string; genres: string[] }[]> {
+    try {
+      const data = (await this.request(
+        `${SPOTIFY_ENDPOINTS.meTopArtists}?limit=${limit}&time_range=medium_term`,
+      )) as { items?: { id?: string; name?: string; genres?: string[] }[] };
+      return (data.items ?? [])
+        .filter((a): a is { id: string; name: string; genres?: string[] } => Boolean(a.id && a.name))
+        .map((a) => ({ id: a.id, name: a.name, genres: a.genres ?? [] }));
+    } catch {
+      return [];
+    }
+  }
+
+  /** Resilient fetch for Followed Artists; silently returns [] on 403. */
+  async getFollowedArtists(limit = 50): Promise<{ id: string; name: string; genres: string[] }[]> {
+    try {
+      const data = (await this.request(
+        `${SPOTIFY_ENDPOINTS.meFollowingArtists}&limit=${limit}`,
+      )) as { artists?: { items?: { id?: string; name?: string; genres?: string[] }[] } };
+      return (data.artists?.items ?? [])
+        .filter((a): a is { id: string; name: string; genres?: string[] } => Boolean(a.id && a.name))
+        .map((a) => ({ id: a.id, name: a.name, genres: a.genres ?? [] }));
+    } catch {
+      return [];
+    }
+  }
+
+  /** Resilient fetch for Recently Played tracks; silently returns [] on 403. */
+  async getRecentlyPlayed(limit = 50): Promise<NormalizedTrack[]> {
+    try {
+      const data = (await this.request(
+        `${SPOTIFY_ENDPOINTS.meRecentlyPlayed}?limit=${limit}`,
+      )) as { items?: { track?: z.infer<typeof TrackSchema> }[] };
+      return (data.items ?? [])
+        .map((i) => normalizeTrack(i.track))
+        .filter((t): t is NormalizedTrack => t !== null);
+    } catch {
+      return [];
+    }
   }
 
   private async page(url: string, offset: number, limit: number): Promise<SpotifyPage<LibraryEntry>> {

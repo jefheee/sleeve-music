@@ -105,8 +105,8 @@ export async function enrichTrackBatch(
     }
   }
 
-  // 2. Parallel Deezer + iTunes (+ optional Last.fm if key exists) with concurrency 6
-  const queue = new AsyncQueue(6);
+  // 2. Parallel Deezer + iTunes (+ optional Last.fm if key exists) with concurrency 8
+  const queue = new AsyncQueue(8);
   const useLastFm = isLastFmConfigured() && !cooldowns.has("lastfm");
   let nonLatinFallbackBudget = 2;
   const nowIso = new Date().toISOString();
@@ -203,7 +203,12 @@ export async function enrichTrackBatch(
           ...(cachedArtist?.macroGenres ?? []),
         ];
 
-        const taxonomy = resolveTaxonomy(rawTagNames, track.script_detected, originCountry);
+        const taxonomy = resolveTaxonomy(
+          rawTagNames,
+          track.script_detected,
+          originCountry,
+          artist,
+        );
 
         // Populate in-memory artist cache for sibling tracks in the same batch
         if (track.artist_norm && taxonomy.macroGenres.length > 0 && !artistCache.has(track.artist_norm)) {

@@ -76,7 +76,7 @@ export async function fetchReccoBeatsBatch(
   try {
     const res = await fetchImpl(url, {
       headers: { Accept: "application/json" },
-      signal: AbortSignal.timeout(6000),
+      signal: AbortSignal.timeout(2500),
       cache: "no-store",
     });
 

@@ -47,6 +47,12 @@ export interface SpotifyPlaylistSummary {
   isCollaborative: boolean;
 }
 
+export interface SpotifyArtistProfile {
+  id: string;
+  name: string;
+  genres: string[];
+}
+
 export interface SpotifyTokenProvider {
   getAccessToken(): Promise<string>;
   /** Called after a 401 with the stale token; must return a fresh token. */

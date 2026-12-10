@@ -12,7 +12,7 @@ import { createSupabaseServiceRoleClient } from "@/lib/supabase/server";
 
 export const maxDuration = 60;
 
-const BATCH_SIZE = 35;
+const BATCH_SIZE = 40;
 const ESSENTIAL_SAMPLE_PER_PLAYLIST = 20;
 
 export async function POST(request: NextRequest) {
@@ -41,7 +41,6 @@ export async function POST(request: NextRequest) {
       findOrphans(liked, playlistRows, monitored).map((o) => o.trackId),
     );
 
-    // Tier 1 (Essential): all orphans + stratified sample of up to 20 tracks per monitored playlist
     const sampledPlaylistIds = new Set<string>();
     const perPlaylistCount = new Map<string, number>();
     for (const row of playlistRows) {
@@ -70,65 +69,51 @@ export async function POST(request: NextRequest) {
     if (targetOrderedIds.length === 0) {
       return NextResponse.json({
         processed: 0,
-        remainingPending: 0,
         done: true,
         scope,
         rateLimitedProviders: [],
       });
     }
 
-    // Fetch pending/failed rows in parallel chunks (max 4 concurrent queries)
-    const chunks: string[][] = [];
-    for (let i = 0; i < targetOrderedIds.length; i += 250) {
-      chunks.push(targetOrderedIds.slice(i, i + 250));
+    // Atomic multi-worker claim via SQL RPC (FOR UPDATE SKIP LOCKED + 45s stale recovery)
+    const { data: claimedRows, error: claimError } = await db.rpc(
+      "sleeve_claim_enrich_batch",
+      {
+        p_track_ids: targetOrderedIds,
+        p_limit: BATCH_SIZE,
+      },
+    );
+
+    if (claimError) throw new Error("enrich_claim_failed");
+    const claimedIds = (claimedRows ?? []).map((r) => r.spotify_track_id);
+
+    if (claimedIds.length === 0) {
+      return NextResponse.json({
+        processed: 0,
+        done: true,
+        scope,
+        rateLimitedProviders: [],
+      });
     }
 
-    const fetchedById = new Map<string, CatalogTrackForEnrichment>();
-    for (let i = 0; i < chunks.length; i += 4) {
-      const group = chunks.slice(i, i + 4);
-      const results = await Promise.all(
-        group.map((slice) =>
-          db
-            .from("tracks_catalog")
-            .select(
-              "spotify_track_id, isrc, title, title_norm, artists_json, artist_norm, duration_ms, script_detected, origin_country, primary_language, macro_genres_json, micro_genres_json, community_tags_json, audio_features_json, deezer_track_id, itunes_preview_url, enrichment_sources_json, enrichment_status",
-            )
-            .in("spotify_track_id", slice)
-            .in("enrichment_status", ["pending", "failed"]),
-        ),
-      );
-      for (const res of results) {
-        for (const row of res.data ?? []) {
-          fetchedById.set(
-            row.spotify_track_id,
-            row as unknown as CatalogTrackForEnrichment,
-          );
-        }
-      }
-    }
+    const { data: trackRows } = await db
+      .from("tracks_catalog")
+      .select(
+        "spotify_track_id, isrc, title, title_norm, artists_json, artist_norm, duration_ms, script_detected, origin_country, primary_language, macro_genres_json, micro_genres_json, community_tags_json, audio_features_json, deezer_track_id, itunes_preview_url, enrichment_sources_json",
+      )
+      .in("spotify_track_id", claimedIds);
 
-    const pendingTracks: CatalogTrackForEnrichment[] = [];
-    let totalPendingCount = 0;
-    for (const id of targetOrderedIds) {
-      const row = fetchedById.get(id);
-      if (!row) continue;
-      totalPendingCount += 1;
-      if (pendingTracks.length < BATCH_SIZE) {
-        pendingTracks.push(row);
-      }
-    }
-
+    const pendingTracks = (trackRows ?? []) as unknown as CatalogTrackForEnrichment[];
     if (pendingTracks.length === 0) {
       return NextResponse.json({
         processed: 0,
-        remainingPending: 0,
         done: true,
         scope,
         rateLimitedProviders: [],
       });
     }
 
-    // 1 single SQL query to pre-populate Artist Metadata Cache from already-enriched tracks
+    // Pre-populate Artist Metadata Cache in 1 SQL query
     const batchArtists = [...new Set(pendingTracks.map((t) => t.artist_norm).filter(Boolean))];
     const artistCache = new Map<string, ArtistCachedKnowledge>();
     if (batchArtists.length > 0) {
@@ -170,7 +155,6 @@ export async function POST(request: NextRequest) {
       cooldownProviders,
     });
 
-    // Bulk upsert updates in 1 single DB roundtrip (preserving required non-null columns from pendingTracks)
     const sourceById = new Map(pendingTracks.map((t) => [t.spotify_track_id, t]));
     const bulkRows = result.updates.map((upd) => {
       const src = sourceById.get(upd.spotify_track_id)!;
@@ -208,11 +192,9 @@ export async function POST(request: NextRequest) {
         .eq("provider", rl.provider);
     }
 
-    const remainingPending = Math.max(0, totalPendingCount - result.updates.length);
     return NextResponse.json({
       processed: result.updates.length,
-      remainingPending,
-      done: remainingPending === 0,
+      done: claimedIds.length < BATCH_SIZE,
       scope,
       rateLimitedProviders: result.rateLimitedProviders,
     });

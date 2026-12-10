@@ -34,7 +34,9 @@ const ptBR = {
     authErrors: {
       access_denied: "Conexão com o Spotify cancelada. Você pode tentar novamente quando quiser.",
       invalid_state: "Sessão expirada ou inválida. Tente conectar novamente.",
-      config_missing: "Credenciais do Spotify ainda não configuradas em .env.local.",
+      config_missing: "Credenciais do Spotify ainda não configuradas no ambiente.",
+      forbidden:
+        "Conta sem acesso no Spotify Developer Dashboard (modo de desenvolvimento). Adicione o e-mail da conta em Users & Access.",
       failed: "Não foi possível concluir a autenticação com o Spotify. Tente novamente.",
     },
     pillarsTitle: "ESPECIFICAÇÕES DO CHASSI",
@@ -249,7 +251,9 @@ const enUS: DeepStringDictionary<typeof ptBR> = {
     authErrors: {
       access_denied: "Spotify connection was cancelled. You can reconnect anytime.",
       invalid_state: "Session expired or invalid. Please try again.",
-      config_missing: "Spotify credentials are not configured in .env.local yet.",
+      config_missing: "Spotify credentials are not configured in the environment yet.",
+      forbidden:
+        "Your Spotify account is not authorized in the Spotify Developer Dashboard (Development Mode). Add its email under Users & Access.",
       failed: "Could not complete Spotify authentication. Please try again.",
     },
     pillarsTitle: "CHASSIS SPECIFICATIONS",

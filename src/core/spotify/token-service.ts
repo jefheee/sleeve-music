@@ -18,8 +18,8 @@ interface TokenResponse {
 const inflight = new Map<string, Promise<string>>();
 
 function basicAuthHeader(): string {
-  const id = process.env.SPOTIFY_CLIENT_ID;
-  const secret = process.env.SPOTIFY_CLIENT_SECRET;
+  const id = process.env.SPOTIFY_CLIENT_ID?.trim();
+  const secret = process.env.SPOTIFY_CLIENT_SECRET?.trim();
   if (!id || !secret) throw new Error("SPOTIFY_CLIENT_ID / SPOTIFY_CLIENT_SECRET are not configured.");
   return `Basic ${Buffer.from(`${id}:${secret}`).toString("base64")}`;
 }
@@ -36,7 +36,18 @@ export async function exchangeAuthorizationCode(code: string, verifier: string, 
     }),
     cache: "no-store",
   });
-  if (!res.ok) throw new Error(`Spotify token exchange failed (${res.status}).`);
+  if (!res.ok) {
+    let detail = "";
+    try {
+      const body = (await res.json()) as { error?: string; error_description?: string };
+      if (body.error || body.error_description) {
+        detail = `: ${[body.error, body.error_description].filter(Boolean).join(" - ")}`;
+      }
+    } catch {
+      // ignore parse failure
+    }
+    throw new Error(`Spotify token exchange failed (${res.status})${detail}`);
+  }
   return (await res.json()) as TokenResponse;
 }
 

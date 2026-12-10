@@ -23,13 +23,14 @@ export interface HomeInitialUser {
   avatarUrl: string | null;
 }
 
-type AuthErrorKey = "access_denied" | "invalid_state" | "config_missing" | "failed";
+type AuthErrorKey = "access_denied" | "invalid_state" | "config_missing" | "forbidden" | "failed";
 
 function isAuthErrorKey(val: string | null): val is AuthErrorKey {
   return (
     val === "access_denied" ||
     val === "invalid_state" ||
     val === "config_missing" ||
+    val === "forbidden" ||
     val === "failed"
   );
 }
@@ -147,7 +148,7 @@ export function HomeShell({
                   <ArrowRight className="h-4 w-4" strokeWidth={1.75} />
                 </Link>
                 <a
-                  href="/api/auth/spotify/login"
+                  href="/api/auth/spotify/login?switch=1"
                   className="hifi-surface-transition inline-flex min-h-12 items-center gap-1.5 rounded-md border border-border bg-surface px-4 py-2.5 font-mono text-xs text-text-secondary hover:text-text-primary"
                 >
                   <span>{t.home.switchAccount}</span>
